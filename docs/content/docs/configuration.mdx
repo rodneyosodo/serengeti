@@ -1,0 +1,169 @@
+---
+title: Configuration
+description: Configure Serengeti broker settings
+---
+
+## Command-Line Options
+
+Configure Serengeti using command-line arguments or environment variables prefixed with `SERENGETI_`.
+
+| Option | Short | Env Variable | Default | Description |
+| --- | --- | --- | --- | --- |
+| `--host` | `-H` | `SERENGETI_HOST` | `0.0.0.0` | Bind address |
+| `--port` | `-p` | `SERENGETI_PORT` | `1883` | Port to listen on |
+| `--log-level` | `-l` | `SERENGETI_LOG_LEVEL` | `info` | Log level (trace, debug, info, warn, error) |
+| `--log-format` |  | `SERENGETI_LOG_FORMAT` | `json` | Log format (json or text) |
+| `--buffer-size` | `-b` | `SERENGETI_BUFFER_SIZE` | `524288` | Socket buffer size in bytes |
+| `--socket-backlog` | `-B` | `SERENGETI_SOCKET_BACKLOG` | `1024` | TCP socket backlog |
+| `--max-read-buffer-size` | `-M` | `SERENGETI_MAX_READ_BUFFER_SIZE` | `10485760` | Maximum read buffer size (10 MB) |
+| `--max-retained-buffer-size` | `-R` | `SERENGETI_MAX_RETAINED_BUFFER_SIZE` | `1048576` | Maximum retained buffer size (1 MB) |
+| `--message-send-timeout` | `-T` | `SERENGETI_MESSAGE_SEND_TIMEOUT` | `5` | Message send timeout in seconds |
+| `--max-packet-errors` | `-E` | `SERENGETI_MAX_PACKET_ERRORS` | `100` | Maximum packet errors before disconnect |
+| `--enable-auth` | `-a` | `SERENGETI_ENABLE_AUTH` | `false` | Enable authentication |
+| `--auth-file` | `-A` | `SERENGETI_AUTH_FILE` | `auth.json` | Auth configuration file |
+| `--storage` | `-s` | `SERENGETI_STORAGE` | `memory` | Storage backend (memory or redb) |
+| `--storage-path` | `-S` | `SERENGETI_STORAGE_PATH` | `./broker.redb` | Storage file path |
+
+---
+
+## Basic Configuration
+
+Start the broker with custom host and port.
+
+```bash
+./serengeti --host 127.0.0.1 --port 1884
+```
+
+Set log level to debug for troubleshooting.
+
+```bash
+./serengeti --log-level debug
+```
+
+---
+
+## Environment Variables
+
+Use environment variables for configuration, especially in containerized environments.
+
+```bash
+export SERENGETI_HOST=0.0.0.0
+export SERENGETI_PORT=1883
+export SERENGETI_LOG_LEVEL=info
+export SERENGETI_LOG_FORMAT=json
+export SERENGETI_BUFFER_SIZE=524288
+./serengeti
+```
+
+Combine command-line and environment variables. Command-line options take precedence.
+
+```bash
+export SERENGETI_PORT=1883
+./serengeti --port 1884  # Uses 1884, not 1883
+```
+
+---
+
+## Log Levels
+
+Control verbosity using standard logging levels: `trace`, `debug`, `info`, `warn`, or `error`.
+
+```bash
+./serengeti --log-level debug
+```
+
+Choose between JSON or text format for log output.
+
+```bash
+./serengeti --log-format text
+```
+
+JSON format is the default and recommended for production use with log aggregators.
+
+---
+
+## Buffer Configuration
+
+Adjust socket buffer sizes based on expected message sizes and client load.
+
+```bash
+./serengeti --buffer-size 1048576  # 1 MB socket buffers
+```
+
+Larger buffers improve performance with large payloads but consume more memory per connection.
+
+Set maximum read buffer size to prevent malicious clients from exhausting memory.
+
+```bash
+./serengeti --max-read-buffer-size 20971520  # 20 MB maximum
+```
+
+Configure message send timeout for slow clients.
+
+```bash
+./serengeti --message-send-timeout 10  # 10 second timeout
+```
+
+---
+
+## Graceful Shutdown
+
+Serengeti handles graceful shutdown on `SIGINT` (Ctrl+C) and `SIGTERM` signals.
+
+The broker waits for all active client sessions to complete before terminating.
+
+---
+
+## Docker Configuration
+
+Example Dockerfile for running Serengeti:
+
+```dockerfile
+FROM rust:1.70 as builder
+WORKDIR /app
+COPY . .
+RUN cargo build --release
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y ca-certificates
+COPY --from=builder /app/target/release/serengeti /usr/local/bin/
+EXPOSE 1883
+CMD ["serengeti", "--host", "0.0.0.0", "--port", "1883"]
+```
+
+---
+
+## Configuration Examples
+
+### Development
+
+```bash
+./serengeti \
+  --log-level debug \
+  --port 1886
+```
+
+### Production with Auth
+
+```bash
+./serengeti \
+  --enable-auth \
+  --auth-file /etc/serengeti/auth.json \
+  --storage redb \
+  --storage-path /var/lib/serengeti/broker.redb \
+  --log-level info
+```
+
+### High Performance
+
+```bash
+./serengeti \
+  --buffer-size 1048576 \
+  --max-read-buffer-size 20971520 \
+  --message-send-timeout 10 \
+  --log-level warn
+```
+
+<Callout>
+  For persistent configuration, use environment variables or orchestration tools like Kubernetes ConfigMaps.
+</Callout>

@@ -1,0 +1,13 @@
+target/
+Dockerfile
+.git
+.gitignore
+.gitattributes
+README.md
+LICENSE
+*.md
+broker.redb
+*.redb
+benchmark/
+docs/
+Makefile

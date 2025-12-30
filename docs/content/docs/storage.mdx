@@ -1,0 +1,200 @@
+---
+title: Storage
+description: Configure persistent storage
+---
+
+## Overview
+
+Serengeti supports two storage backends for retained messages: in-memory and persistent Redb storage.
+
+Choose based on your requirements for performance, persistence, and reliability.
+
+---
+
+## In-Memory Storage
+
+Fastest option with no disk I/O overhead, default configuration.
+
+```bash
+./serengeti --storage memory
+```
+
+Or simply omit the storage parameter since memory is the default:
+
+```bash
+./serengeti
+```
+
+### Characteristics
+
+- Fastest performance with lock-free concurrent HashMap
+- No disk I/O overhead
+- Zero-allocation topic matching
+- Data lost on broker restart
+- Not suitable for production persistence
+
+### Use Cases
+
+Development and testing environments where data persistence is not required.
+
+---
+
+## Redb Storage
+
+Persistent storage that survives broker restarts using Redb database.
+
+```bash
+./serengeti --storage redb
+```
+
+Specify a custom storage file path:
+
+```bash
+./serengeti --storage redb --storage-path ./data/broker.redb
+```
+
+### Characteristics
+
+- Data persists across restarts
+- Embedded database with B-tree structure
+- Pure Rust implementation
+- Single file storage for easy backup
+- ACID transactions for reliability
+- Uses spawn_blocking to avoid blocking async runtime
+- Slightly slower than in-memory due to disk I/O
+
+### Use Cases
+
+Production deployments requiring reliable retained message persistence.
+
+---
+
+## Persistence Example
+
+Test retained message persistence across broker restarts.
+
+Start the broker with Redb storage:
+
+```bash
+./serengeti --storage redb --port 1886
+```
+
+Publish a retained message:
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1886 \
+  -t "config/temperature" \
+  -m "22" -r
+```
+
+Subscribe and receive the retained message:
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1886 \
+  -t "config/temperature" -v
+# Output: config/temperature 22
+```
+
+Stop and restart the broker:
+
+```bash
+pkill serengeti
+./serengeti --storage redb --port 1886
+```
+
+New subscriber still receives the retained message:
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1886 \
+  -t "config/temperature" -v
+# Output: config/temperature 22
+```
+
+---
+
+## Storage Configuration
+
+### Development
+
+```bash
+./serengeti --storage memory --port 1886
+```
+
+### Production Default
+
+```bash
+./serengeti --storage redb --port 1883
+```
+
+### Custom Path
+
+```bash
+./serengeti \
+  --storage redb \
+  --storage-path /var/lib/serengeti/broker.redb
+```
+
+### Environment Variables
+
+```bash
+export SERENGETI_STORAGE=redb
+export SERENGETI_STORAGE_PATH=/data/broker.redb
+./serengeti
+```
+
+---
+
+## Retained Messages
+
+Retained messages are stored by the broker and delivered to new subscribers.
+
+Publish a retained message:
+
+```bash
+mosquitto_pub -h localhost -t "status/online" -m "true" -r
+```
+
+Clear a retained message:
+
+```bash
+mosquitto_pub -h localhost -t "status/online" -m "" -r
+```
+
+Both storage backends support retained messages. In-memory storage loses retained messages on restart, while Redb persists them.
+
+---
+
+## Performance Considerations
+
+In-memory storage offers the best performance for high-throughput scenarios.
+
+Redb storage adds minimal overhead but provides persistence for critical data.
+
+Consider your requirements when choosing between speed and reliability.
+
+---
+
+## Backup and Restore
+
+Redb uses a single file for storage, making backups simple.
+
+Backup the storage file:
+
+```bash
+cp broker.redb broker.redb.backup
+```
+
+Restore from backup:
+
+```bash
+cp broker.redb.backup broker.redb
+./serengeti --storage redb
+```
+
+Ensure the broker is stopped before performing backup or restore operations.
+
+---
+
+<Callout>
+  For production deployments, use Redb storage to ensure retained messages survive broker restarts.
+</Callout>

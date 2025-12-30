@@ -1,0 +1,87 @@
+configs:
+  mosquitto-config:
+    content: |
+      persistence true
+      allow_anonymous true
+      listener 5104
+      protocol mqtt
+      persistence_location /mosquitto/data/
+      log_dest file /mosquitto/log/mosquitto.log
+
+volumes:
+  serengeti-benchmark-mosquitto-data-volume:
+  serengeti-benchmark-mosquitto-log-volume:
+
+networks:
+  serengeti-benchmark-base-net:
+    driver: bridge
+    name: serengeti-benchmark-base-net
+
+services:
+  serengeti-benchmark-serengeti:
+    image: ghcr.io/rodneyosodo/serengeti:latest
+    container_name: serengeti-benchmark-serengeti
+    restart: on-failure
+    ports:
+      - 5100:1883
+    networks:
+      - serengeti-benchmark-base-net
+
+  serengeti-benchmark-nanomq:
+    image: docker.io/emqx/nanomq:0.18.2-slim
+    container_name: serengeti-benchmark-nanomq
+    restart: on-failure
+    ports:
+      - 5101:1883
+      - 5102:8083
+      - 5103:8883
+    networks:
+      - serengeti-benchmark-base-net
+
+  serengeti-benchmark-mosquitto:
+    image: docker.io/library/eclipse-mosquitto:2.0.22
+    container_name: serengeti-benchmark-mosquitto
+    restart: on-failure
+    ports:
+      - 5104:5104
+      - 5105:9001
+      - 5106:8883
+    networks:
+      - serengeti-benchmark-base-net
+    volumes:
+      - serengeti-benchmark-mosquitto-data-volume:/mosquitto/data
+      - serengeti-benchmark-mosquitto-log-volume:/mosquitto/log
+    configs:
+      - source: mosquitto-config
+        target: /mosquitto/config/mosquitto.conf
+
+  serengeti-benchmark-rumqttd:
+    image: docker.io/bytebeamio/rumqttd:latest
+    container_name: serengeti-benchmark-rumqttd
+    restart: on-failure
+    ports:
+      - 5107:1883
+      - 5108:1884
+    networks:
+      - serengeti-benchmark-base-net
+
+  serengeti-benchmark-vernemq:
+    image: docker.io/vernemq/vernemq:latest
+    container_name: serengeti-benchmark-vernemq
+    restart: on-failure
+    ports:
+      - 5113:1883
+    environment:
+      - DOCKER_VERNEMQ_ALLOW_ANONYMOUS=on
+      - DOCKER_VERNEMQ_ACCEPT_EULA=yes
+    networks:
+      - serengeti-benchmark-base-net
+
+  serengeti-benchmark-hivemq:
+    image: docker.io/hivemq/hivemq-ce:latest
+    container_name: serengeti-benchmark-hivemq
+    restart: on-failure
+    ports:
+      - 5118:1883
+    networks:
+      - serengeti-benchmark-base-net

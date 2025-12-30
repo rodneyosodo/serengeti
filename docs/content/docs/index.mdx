@@ -1,0 +1,70 @@
+---
+title: Introduction
+description: High-performance MQTT broker in Rust
+---
+
+Serengeti is a high-performance, plugin-extensible MQTT broker built in Rust that brings the vast, interconnected ecosystem of the African plains to your messaging infrastructure.
+
+## Features
+
+Full implementation of MQTT 3.1.1 specification with comprehensive validation including support for all packet types, QoS levels, retained messages, Last Will Testament, and topic wildcards.
+
+Built-in security with username/password authentication and ACL-based topic authorization with wildcard pattern matching for flexible access control.
+
+Flexible storage options supporting both in-memory and persistent backends with the Redb embedded database for reliable message retention across restarts.
+
+Optimized for performance with lock-free data structures, trie-based topic matching, async I/O using Tokio runtime, zero-copy buffer handling, and configurable timeouts.
+
+## Getting Started
+
+Quick start guide to get Serengeti running in minutes.
+
+1. Install Rust and Cargo from rustup.rs
+
+2. Clone and build Serengeti from source
+
+   ```bash
+   git clone https://github.com/rodneyosodo/serengeti.git
+   cd serengeti
+   cargo build --release
+   ```
+
+3. Run the broker on default port 1883
+
+   ```bash
+   ./target/release/serengeti
+   ```
+
+4. Connect clients using mosquitto CLI tools
+
+   ```bash
+   mosquitto_pub -h localhost -t "test/topic" -m "Hello"
+   mosquitto_sub -h localhost -t "test/topic" -v
+   ```
+
+## Key Concepts
+
+### Topics
+
+Hierarchical UTF-8 strings that organize messages, like `sensors/kitchen/temperature`. Topics use forward slashes as separators and support wildcards.
+
+### Subscriptions
+
+Clients register interest in topics to receive messages. Wildcards enable flexible subscriptions: `+` matches one level, `#` matches multiple.
+
+### QoS Levels
+
+Quality of Service levels guarantee message delivery: QoS 0 (at most once), QoS 1 (at least once), and QoS 2 (exactly once).
+
+### Retained Messages
+
+Brokers store the last message on a topic. New subscribers immediately receive the most recent retained message when they subscribe.
+
+<Cards>
+  <Card title="Getting Started" href="/docs/getting-started" />
+  <Card title="Configuration" href="/docs/configuration" />
+  <Card title="Authentication" href="/docs/authentication" />
+  <Card title="Storage" href="/docs/storage" />
+  <Card title="Architecture" href="/docs/architecture" />
+  <Card title="Protocol Support" href="/docs/protocol" />
+</Cards>

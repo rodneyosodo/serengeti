@@ -1,0 +1,252 @@
+---
+title: Authentication
+description: Secure your MQTT broker
+---
+
+## Overview
+
+Serengeti provides username/password authentication and ACL-based topic authorization.
+
+Authentication validates user credentials before allowing connections. ACLs control which topics users can publish to or subscribe from.
+
+---
+
+## Enable Authentication
+
+Start the broker with authentication enabled.
+
+```bash
+./serengeti --enable-auth --port 1887
+```
+
+The broker will load the auth configuration from `auth.json` by default.
+
+Specify a custom auth file path:
+
+```bash
+./serengeti --enable-auth --auth-file /etc/serengeti/auth.json
+```
+
+---
+
+## Auth Configuration File
+
+Create an `auth.json` file defining users and their permissions.
+
+```json
+{
+  "users": [
+    {
+      "username": "admin",
+      "password": "admin123"
+    },
+    {
+      "username": "sensor",
+      "password": "sensor123"
+    },
+    {
+      "username": "user",
+      "password": "user123"
+    }
+  ],
+  "acls": [
+    {
+      "username": "admin",
+      "permissions": [
+        {
+          "topic": "#",
+          "action": "readwrite"
+        }
+      ]
+    },
+    {
+      "username": "sensor",
+      "permissions": [
+        {
+          "topic": "sensors/#",
+          "action": "write"
+        }
+      ]
+    },
+    {
+      "username": "user",
+      "permissions": [
+        {
+          "topic": "sensors/#",
+          "action": "read"
+        }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+## Users Section
+
+Define client credentials in the `users` array.
+
+Each user requires a `username` and `password`. Passwords are stored in plain text in the configuration file, so protect the file appropriately.
+
+---
+
+## ACLs Section
+
+Control access to topics using Access Control Lists.
+
+Each ACL entry has a `username` and a list of `permissions`. Permissions define topic access rules.
+
+---
+
+## ACL Actions
+
+Specify the type of access granted for each topic.
+
+| Action | Aliases | Description |
+| --- | --- | --- |
+| `read` | `subscribe` | Allow subscribing to topics |
+| `write` | `publish` | Allow publishing to topics |
+| `readwrite` | `all` | Allow both read and write |
+
+Example of different permission types:
+
+```json
+{
+  "acls": [
+    {
+      "username": "reader",
+      "permissions": [
+        {
+          "topic": "sensors/#",
+          "action": "read"
+        }
+      ]
+    },
+    {
+      "username": "writer",
+      "permissions": [
+        {
+          "topic": "sensors/#",
+          "action": "write"
+        }
+      ]
+    },
+    {
+      "username": "fullaccess",
+      "permissions": [
+        {
+          "topic": "#",
+          "action": "readwrite"
+        }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+## Wildcard Support
+
+ACLs support MQTT wildcards for flexible authorization patterns.
+
+Use `+` to match a single topic level:
+
+```json
+{
+  "topic": "sensors/+/temperature",
+  "action": "read"
+}
+```
+
+This allows reading from `sensors/kitchen/temperature` but not `sensors/kitchen/temperature/status`.
+
+Use `#` to match multiple topic levels:
+
+```json
+{
+  "topic": "sensors/#",
+  "action": "write"
+}
+```
+
+This allows publishing to any topic under `sensors/` including `sensors/temp` and `sensors/humidity/room1`.
+
+---
+
+## Connecting with Authentication
+
+Provide username and password when connecting clients.
+
+```bash
+# Subscribe with authentication
+mosquitto_sub -h 127.0.0.1 -p 1887 \
+  -t "sensors/temperature" \
+  -u admin -P admin123 -v
+```
+
+```bash
+# Publish with authentication
+mosquitto_pub -h 127.0.0.1 -p 1887 \
+  -t "sensors/temperature" \
+  -m "25.5" \
+  -u sensor -P sensor123
+```
+
+---
+
+## Authentication Flow
+
+### Publish Flow
+
+1. Client sends PUBLISH packet
+2. Broker checks ACL for write permission
+3. If authorized, forward to subscribers
+4. If not authorized, reject with error
+
+### Subscribe Flow
+
+1. Client sends SUBSCRIBE packet
+2. Broker checks ACL for read permission
+3. If authorized, add subscription
+4. If not authorized, reject with error
+
+---
+
+## Security Best Practices
+
+Use strong passwords for all user accounts.
+
+```json
+{
+  "username": "admin",
+  "password": "StrongP@ssw0rd!123"
+}
+```
+
+Restrict users to only the topics they need access to.
+
+```json
+{
+  "username": "sensor1",
+  "permissions": [
+    {
+      "topic": "sensors/sensor1/#",
+      "action": "write"
+    }
+  ]
+}
+```
+
+Secure the auth configuration file with appropriate file permissions.
+
+```bash
+chmod 600 auth.json
+```
+
+---
+
+<Callout>
+  Authentication is required for production deployments. Combine with TLS encryption for complete security.
+</Callout>

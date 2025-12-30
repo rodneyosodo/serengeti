@@ -1,0 +1,300 @@
+use crate::error::MqttError;
+use crate::utils::topic_matches;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthFile {
+    pub users: Vec<UserConfig>,
+    pub acls: Vec<AclEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserConfig {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AclEntry {
+    pub username: String,
+    pub permissions: Vec<Permission>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Permission {
+    pub topic: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthManager {
+    enabled: bool,
+    users: HashMap<String, User>,
+    acls: Vec<AclRule>,
+}
+
+#[derive(Debug, Clone)]
+struct User {
+    password: String,
+}
+
+#[derive(Debug, Clone)]
+struct AclRule {
+    username: String,
+    topic_pattern: String,
+    can_read: bool,
+    can_write: bool,
+}
+
+impl AuthManager {
+    pub fn new() -> Self {
+        Self {
+            enabled: false,
+            users: HashMap::new(),
+            acls: Vec::new(),
+        }
+    }
+
+    pub fn from_file(path: &str) -> Result<Self, MqttError> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| MqttError::ConfigError(format!("Failed to read auth file: {}", e)))?;
+
+        let auth_file: AuthFile = serde_json::from_str(&content)
+            .map_err(|e| MqttError::ConfigError(format!("Failed to parse auth file: {}", e)))?;
+
+        let mut users = HashMap::new();
+        for user_config in auth_file.users {
+            users.insert(
+                user_config.username.clone(),
+                User {
+                    password: user_config.password,
+                },
+            );
+        }
+
+        let mut acls = Vec::new();
+        for acl_entry in auth_file.acls {
+            for permission in acl_entry.permissions {
+                let (can_read, can_write) = match permission.action.to_lowercase().as_str() {
+                    "read" => (true, false),
+                    "write" => (false, true),
+                    "subscribe" => (true, false),
+                    "publish" => (false, true),
+                    "readwrite" => (true, true),
+                    "all" => (true, true),
+                    _ => (false, false),
+                };
+                acls.push(AclRule {
+                    username: acl_entry.username.clone(),
+                    topic_pattern: permission.topic,
+                    can_read,
+                    can_write,
+                });
+            }
+        }
+
+        info!(
+            "Loaded auth config: {} users, {} ACL rules",
+            users.len(),
+            acls.len()
+        );
+
+        Ok(Self {
+            enabled: true,
+            users,
+            acls,
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn authenticate(&self, username: Option<&str>, password: Option<&str>) -> bool {
+        if !self.enabled {
+            return true;
+        }
+
+        let username = match username {
+            Some(u) => u,
+            None => return false,
+        };
+
+        let user = if let Some(u) = self.users.get(username) {
+            u
+        } else {
+            debug!("Authentication failed: user '{}' not found", username);
+            return false;
+        };
+
+        let password = match password {
+            Some(p) => p,
+            None => return false,
+        };
+
+        if password == user.password {
+            debug!("Authentication successful for user '{}'", username);
+            true
+        } else {
+            debug!(
+                "Authentication failed: invalid password for user '{}'",
+                username
+            );
+            false
+        }
+    }
+
+    pub fn can_publish(&self, username: &str, topic: &str) -> bool {
+        if !self.enabled {
+            return true;
+        }
+
+        for rule in &self.acls {
+            if rule.username == username
+                && rule.can_write
+                && topic_matches(topic, &rule.topic_pattern)
+            {
+                debug!(
+                    "User '{}' can publish to '{}' (matched ACL pattern '{}')",
+                    username, topic, rule.topic_pattern
+                );
+                return true;
+            }
+        }
+
+        warn!(
+            "User '{}' not authorized to publish to '{}'",
+            username, topic
+        );
+        false
+    }
+
+    pub fn can_subscribe(&self, username: &str, topic: &str) -> bool {
+        if !self.enabled {
+            return true;
+        }
+
+        for rule in &self.acls {
+            if rule.username == username
+                && rule.can_read
+                && topic_matches(topic, &rule.topic_pattern)
+            {
+                debug!(
+                    "User '{}' can subscribe to '{}' (matched ACL pattern '{}')",
+                    username, topic, rule.topic_pattern
+                );
+                return true;
+            }
+        }
+
+        warn!(
+            "User '{}' not authorized to subscribe to '{}'",
+            username, topic
+        );
+        false
+    }
+}
+
+impl Default for AuthManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auth_manager_disabled() {
+        let auth = AuthManager::new();
+        assert!(!auth.is_enabled());
+        assert!(auth.authenticate(None, None));
+        assert!(auth.can_publish("anyone", "any/topic"));
+        assert!(auth.can_subscribe("anyone", "any/topic"));
+    }
+
+    #[test]
+    fn test_authenticate_success() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.is_enabled());
+        assert!(auth.authenticate(Some("admin"), Some("admin123")));
+    }
+
+    #[test]
+    fn test_authenticate_wrong_password() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(!auth.authenticate(Some("admin"), Some("wrongpassword")));
+    }
+
+    #[test]
+    fn test_authenticate_unknown_user() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(!auth.authenticate(Some("unknown"), Some("password")));
+    }
+
+    #[test]
+    fn test_authenticate_missing_username() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(!auth.authenticate(None, Some("password")));
+    }
+
+    #[test]
+    fn test_authenticate_missing_password() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(!auth.authenticate(Some("admin"), None));
+    }
+
+    #[test]
+    fn test_can_publish_allowed() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.can_publish("sensor", "sensors/temperature"));
+    }
+
+    #[test]
+    fn test_can_publish_denied() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(!auth.can_publish("user", "sensors/temperature"));
+    }
+
+    #[test]
+    fn test_can_subscribe_allowed() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.can_subscribe("user", "sensors/temperature"));
+    }
+
+    #[test]
+    fn test_can_subscribe_denied() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(!auth.can_subscribe("sensor", "sensors/temperature"));
+    }
+
+    #[test]
+    fn test_can_publish_wildcard_match() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.can_publish("sensor", "sensors/any"));
+    }
+
+    #[test]
+    fn test_can_subscribe_wildcard_match() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.can_subscribe("user", "sensors/any"));
+    }
+
+    #[test]
+    fn test_permission_action_readwrite() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.can_publish("admin", "sensors/data"));
+        assert!(auth.can_subscribe("admin", "sensors/data"));
+    }
+
+    #[test]
+    fn test_permission_action_all() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        assert!(auth.can_publish("admin", "system/#"));
+        assert!(auth.can_subscribe("admin", "system/#"));
+    }
+}

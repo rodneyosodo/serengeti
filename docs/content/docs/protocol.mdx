@@ -1,0 +1,249 @@
+---
+title: Protocol Support
+description: MQTT 3.1.1 implementation details
+---
+
+## Overview
+
+Serengeti implements the MQTT 3.1.1 protocol specification with comprehensive validation and all required packet types.
+
+Supports all three QoS levels, retained messages, and topic wildcards.
+
+---
+
+## Packet Types
+
+Full implementation of all MQTT 3.1.1 packet types.
+
+| Packet Type | Description |
+| --- | --- |
+| CONNECT | Client connection initiation |
+| CONNACK | Connection acknowledgment |
+| PUBLISH | Message publication |
+| PUBACK | QoS 1 acknowledgment |
+| PUBREC | QoS 2 acknowledgment |
+| PUBREL | QoS 2 release |
+| PUBCOMP | QoS 2 completion |
+| SUBSCRIBE | Topic subscription |
+| SUBACK | Subscription acknowledgment |
+| UNSUBSCRIBE | Topic unsubscription |
+| UNSUBACK | Unsubscription acknowledgment |
+| PINGREQ | Keep-alive request |
+| PINGRESP | Keep-alive response |
+| DISCONNECT | Client disconnection |
+
+---
+
+## QoS Levels
+
+Three Quality of Service levels with different delivery guarantees.
+
+### QoS 0 - At Most Once
+
+Fire and forget with no acknowledgment. Fastest but messages may be lost.
+
+Use case: Sensor data where occasional loss is acceptable.
+
+### QoS 1 - At Least Once
+
+Guaranteed delivery with PUBACK acknowledgment. Messages may arrive more than once.
+
+Use case: Critical alerts where delivery is more important than deduplication.
+
+### QoS 2 - Exactly Once
+
+Four-way handshake ensures exactly-once delivery. Highest reliability with overhead.
+
+Flow: PUBLISH → PUBREC → PUBREL → PUBCOMP
+
+Use case: Financial transactions where duplicate delivery is unacceptable.
+
+---
+
+## Topic Wildcards
+
+Flexible subscription patterns using wildcards.
+
+Use `+` to match a single topic level:
+
+```bash
+mosquitto_sub -t "home/+/temp" -v
+# Matches: home/kitchen/temp, home/bedroom/temp
+# Does not match: home/kitchen/temp/status
+```
+
+Use `#` to match multiple topic levels:
+
+```bash
+mosquitto_sub -t "sensors/#" -v
+# Matches: sensors/temp, sensors/humidity/room1, sensors/data/multi/level
+```
+
+---
+
+## Retained Messages
+
+Brokers store the last message on a topic for new subscribers.
+
+Publish a retained message:
+
+```bash
+mosquitto_pub -h localhost -t "config/setting" -m "value" -r
+```
+
+New subscribers immediately receive the retained message:
+
+```bash
+mosquitto_sub -h localhost -t "config/setting" -v
+# Output: config/setting value
+```
+
+Clear retained messages by publishing empty payload with retain flag:
+
+```bash
+mosquitto_pub -h localhost -t "config/setting" -m "" -r
+```
+
+---
+
+## Client ID Validation
+
+Client IDs must be 1-23 characters per MQTT 3.1 specification.
+
+Empty client IDs are allowed with clean session enabled. Server generates a UUID v7 for empty client IDs.
+
+Invalid client IDs with persistent sessions receive CONNACK return code 2.
+
+---
+
+## Topic Name Validation
+
+Topic names must be 1-32767 characters without wildcards or double slashes.
+
+Publish topics cannot contain `+` or `#` wildcards. Topics with double slashes (`//`) are rejected.
+
+Invalid topic names return MalformedPacket error.
+
+---
+
+## Last Will Testament
+
+Clients specify a message to be published if they disconnect unexpectedly.
+
+Specified in the CONNECT packet with topic, message, QoS, and retain flag. Will is executed when session terminates without sending DISCONNECT packet.
+
+Will messages are not executed when broker receives DISCONNECT or during graceful shutdown.
+
+---
+
+## UTF-8 Encoding
+
+All string fields use UTF-8 encoding as specified in MQTT 3.1.1.
+
+---
+
+## Variable Length Encoding
+
+Remaining length field uses variable byte integer encoding up to 4 bytes.
+
+Supports messages up to 268,435,455 bytes in size.
+
+### 1 Byte
+
+Remaining length = 0-127
+
+Single byte encoding
+
+### 2 Bytes
+
+Remaining length = 128-16383
+
+Two bytes with continuation bit
+
+### 3 Bytes
+
+Remaining length = 16384-2097151
+
+Three bytes with continuation bits
+
+### 4 Bytes
+
+Remaining length = 2097152-268435455
+
+Four bytes with continuation bits (maximum)
+
+---
+
+## Connect Flags
+
+CONNECT packet flags control connection behavior.
+
+| Flag | Description |
+| --- | --- |
+| Clean session | Start with clean session state |
+| Will flag | Last will testament message present |
+| Will QoS | QoS level for will message |
+| Will retain | Retain flag for will message |
+| Username | Username present in payload |
+| Password | Password present in payload |
+
+---
+
+## Return Codes
+
+CONNACK return codes indicate connection status.
+
+| Code | Description |
+| --- | --- |
+| 0 | Connection accepted |
+| 1 | Connection refused, unacceptable protocol version |
+| 2 | Connection refused, identifier rejected |
+| 3 | Connection refused, server unavailable |
+| 4 | Connection refused, bad username or password |
+| 5 | Connection refused, not authorized |
+
+---
+
+## Keep-Alive
+
+Keep-alive interval maintains the connection.
+
+Clients send PINGREQ if no other packets sent within the keep-alive period.
+
+Broker responds with PINGRESP to keep connection alive.
+
+Broker monitors keepalive timeout at 1.5x the keep-alive interval. Client disconnected if no packets received within timeout window.
+
+Zero keep-alive disables timeout monitoring.
+
+---
+
+## Session Persistence
+
+Clients can maintain session state across reconnections using clean session flag.
+
+### Clean Session False
+
+Session state including in-flight messages and subscriptions persists between connections.
+
+Broker stores pending QoS 1 and QoS 2 messages for redelivery when client reconnects.
+
+Client ID must be valid (1-23 characters) for persistent sessions.
+
+### Clean Session True
+
+Session state is discarded when client disconnects.
+
+All subscriptions and in-flight messages are cleared. Fresh start on each connection.
+
+### Client Takeover
+
+New connection with same client ID disconnects previous session.
+
+Prevents duplicate connections but allows clients to reconnect after network issues.
+
+---
+
+<Callout>
+  MQTT 5.0 support is planned for future releases. Currently only MQTT 3.1.1 is supported.
+</Callout>

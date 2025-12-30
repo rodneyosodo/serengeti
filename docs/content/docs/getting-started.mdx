@@ -1,0 +1,126 @@
+---
+title: Getting Started
+description: Install and run Serengeti broker
+---
+
+## Prerequisites
+
+Install Rust 1.70 or later to build Serengeti from source.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source $HOME/.cargo/env
+```
+
+Cargo is included with Rust installation.
+
+---
+
+## Build from Source
+
+Clone the repository and build the release binary.
+
+```bash
+git clone https://github.com/rodneyosodo/serengeti.git
+cd serengeti
+cargo build --release
+```
+
+The compiled binary will be available at `target/release/serengeti`.
+
+---
+
+## Run the Broker
+
+Start the broker with default settings on port 1883.
+
+```bash
+./target/release/serengeti
+```
+
+Specify a custom port if needed.
+
+```bash
+./target/release/serengeti --port 1884
+```
+
+---
+
+## Test with Mosquitto Clients
+
+Use mosquitto command-line tools to verify the broker works correctly.
+
+Terminal 1 - Start the broker:
+
+```bash
+./target/release/serengeti --port 1886
+```
+
+Terminal 2 - Subscribe to a topic:
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1886 -t "test/topic" -v
+```
+
+Terminal 3 - Publish messages:
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1886 -t "test/topic" -m "Hello, Serengeti!"
+```
+
+---
+
+## Wildcard Testing
+
+Test topic wildcard functionality with multiple clients.
+
+Subscribe to all temperature sensors:
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1886 -t "home/+/temp" -v
+```
+
+Publish to matching topics:
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1886 -t "home/kitchen/temp" -m "25°C"
+mosquitto_pub -h 127.0.0.1 -p 1886 -t "home/bedroom/temp" -m "22°C"
+```
+
+Both messages will be received by the subscriber.
+
+---
+
+## Retained Messages
+
+Publish and receive retained messages that persist for new subscribers.
+
+```bash
+# Publish retained message
+mosquitto_pub -h 127.0.0.1 -p 1886 -t "config/temperature" -m "22" -r
+```
+
+Any new subscriber will immediately receive this message:
+
+```bash
+mosquitto_sub -h 127.0.0.1 -p 1886 -t "config/temperature" -v
+# Output: config/temperature 22
+```
+
+Clear retained messages by publishing an empty payload with retain flag:
+
+```bash
+mosquitto_pub -h 127.0.0.1 -p 1886 -t "config/temperature" -m "" -r
+```
+
+---
+
+## Next Steps
+
+Explore advanced features like authentication, persistent storage, and configuration options.
+
+<Callout>
+  Need help? Check the <a href="/docs/configuration">Configuration</a> and{" "}
+  <a href="/docs/authentication">Authentication</a> sections for advanced setup
+  options.
+</Callout>

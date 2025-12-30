@@ -1,0 +1,41 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+:root {
+  --color-fd-background: hsl(38, 20%, 97%);
+  --color-fd-foreground: hsl(25, 10%, 10%);
+  --color-fd-muted: hsl(38, 15%, 92%);
+  --color-fd-muted-foreground: hsl(25, 8%, 45%);
+  --color-fd-popover: hsl(38, 15%, 96%);
+  --color-fd-popover-foreground: hsl(25, 10%, 15%);
+  --color-fd-card: hsl(38, 18%, 94%);
+  --color-fd-card-foreground: hsl(25, 10%, 10%);
+  --color-fd-border: hsla(25, 15%, 70%, 40%);
+  --color-fd-primary: hsl(28, 50%, 45%);
+  --color-fd-primary-foreground: hsl(38, 20%, 98%);
+  --color-fd-secondary: hsl(38, 30%, 88%);
+  --color-fd-secondary-foreground: hsl(25, 10%, 15%);
+  --color-fd-accent: hsla(38, 70%, 55%, 40%);
+  --color-fd-accent-foreground: hsl(25, 10%, 10%);
+  --color-fd-ring: hsl(28, 50%, 45%);
+}
+
+.dark {
+  --color-fd-background: hsl(25, 8%, 8%);
+  --color-fd-foreground: hsl(35, 15%, 92%);
+  --color-fd-muted: hsl(28, 12%, 14%);
+  --color-fd-muted-foreground: hsla(38, 10%, 65%, 0.8);
+  --color-fd-popover: hsl(25, 8%, 12%);
+  --color-fd-popover-foreground: hsl(35, 15%, 88%);
+  --color-fd-card: hsl(28, 10%, 10%);
+  --color-fd-card-foreground: hsl(35, 15%, 94%);
+  --color-fd-border: hsla(38, 15%, 35%, 30%);
+  --color-fd-primary: hsl(38, 60%, 55%);
+  --color-fd-primary-foreground: hsl(25, 10%, 10%);
+  --color-fd-secondary: hsl(28, 15%, 16%);
+  --color-fd-secondary-foreground: hsl(35, 15%, 90%);
+  --color-fd-accent: hsla(38, 70%, 45%, 30%);
+  --color-fd-accent-foreground: hsl(35, 15%, 92%);
+  --color-fd-ring: hsl(38, 60%, 55%);
+}

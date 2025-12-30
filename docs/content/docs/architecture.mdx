@@ -1,0 +1,195 @@
+---
+title: Architecture
+description: Understand Serengeti's design
+---
+
+## Overview
+
+Serengeti follows an event-driven architecture with clear separation of concerns for scalability and maintainability.
+
+```
+serengeti/
+├── broker/           # Core broker logic
+│   ├── mod.rs       # Broker coordinator
+│   ├── router.rs    # Message routing
+│   ├── session.rs   # Client session management
+│   ├── state.rs     # Shared broker state
+│   └── trie.rs      # Topic trie for fast matching
+├── protocol/        # MQTT protocol implementation
+│   ├── packet.rs    # Packet encoding/decoding
+│   ├── types.rs     # Core types
+│   └── mod.rs       # Protocol module
+├── storage/         # Storage layer
+│   ├── retained.rs  # In-memory storage
+│   ├── redb.rs      # Persistent storage
+│   └── mod.rs       # Storage trait
+├── auth.rs          # Authentication and authorization
+├── config.rs        # Configuration management
+├── error.rs         # Error types
+├── utils.rs         # Utility functions
+└── main.rs          # Entry point
+```
+
+---
+
+## Broker Core
+
+The broker accepts connections and spawns sessions for each client.
+
+Handles graceful shutdown with cancellation tokens and task tracking.
+
+```rust
+Broker::with_auth_and_storage(auth_manager, storage)
+    .run(&address, buffer_size, shutdown_token)
+    .await
+```
+
+---
+
+## Router
+
+Matches published messages to subscribers using topic patterns with wildcard support.
+
+Routes messages with configurable timeouts to handle slow clients. QoS 0 messages use non-blocking sends, while QoS 1 and QoS 2 wait with timeout.
+
+## Topic Trie
+
+Efficient O(L) subscription matching where L is topic depth using a specialized trie data structure.
+
+Handles wildcards (`+` and `#`) natively in the trie structure. Much faster than O(N) linear scan of subscriptions.
+
+---
+
+## Session
+
+Manages individual client connections and message I/O.
+
+Each session runs independently to handle client communication without blocking others. Tracks in-flight messages for QoS 1 and QoS 2 delivery guarantees.
+
+Maintains session state for persistent sessions including in-flight messages and pending acknowledgments. Sessions can be restored after reconnection for clients with clean session disabled.
+
+Implements keepalive timeout monitoring with configurable intervals. Disconnects clients that fail to send PINGREQ within the keepalive window.
+
+---
+
+## State
+
+Thread-safe shared state for subscriptions, retained messages, and session state.
+
+Uses a mix of lock-free data structures and locks for optimal performance. Client registry uses lock-free papaya HashMap for blazing fast lookups. Subscriptions use RwLock on the topic trie for concurrent reads.
+
+Stores session state for persistent sessions to enable message redelivery after reconnection.
+
+---
+
+## Storage
+
+Pluggable storage layer for retained message persistence with async trait interface.
+
+Two implementations available: lock-free in-memory storage using papaya HashMap, and persistent Redb storage using spawn_blocking for disk I/O.
+
+```rust
+storage.store_retained(topic, message).await
+```
+
+Storage operations are async to maintain high performance without blocking the broker event loop.
+
+---
+
+## Key Components
+
+### Broker
+
+Accepts connections and spawns sessions for each client. Manages the accept loop and coordinates graceful shutdown.
+
+### Router
+
+Matches published messages to subscribers using topic patterns. Supports wildcard matching for flexible routing.
+
+### Session
+
+Manages individual client connections and message I/O. Handles MQTT packet encoding and decoding per client.
+
+### State
+
+Thread-safe shared state using lock-free structures where possible. Coordinates access across concurrent sessions with minimal contention.
+
+### Storage
+
+Async storage layer for retained message persistence. Supports pluggable backends with async trait interface.
+
+### Topic Trie
+
+Specialized trie data structure for O(L) topic matching. Dramatically faster than linear scanning for high subscription counts.
+
+---
+
+## Message Flow
+
+Publish messages flow through the broker components.
+
+1. Client sends PUBLISH packet to session
+2. Session decodes packet and validates
+3. Message passes to router for matching
+4. Router finds matching subscriptions
+5. Message forwarded to subscriber sessions
+6. Subscribers receive message
+
+Subscribe messages flow similarly.
+
+1. Client sends SUBSCRIBE packet to session
+2. Session decodes and validates authorization
+3. Subscription added to shared state
+4. Matching retained messages delivered immediately
+
+---
+
+## Concurrency Model
+
+Tokio async runtime handles concurrent connections efficiently.
+
+Each client session runs as an independent async task.
+
+Shared state protected with locks for thread-safe access.
+
+Event channels minimize contention between tasks.
+
+---
+
+## Performance Optimizations
+
+Lock-free data structures using papaya HashMap for client registry and retained storage eliminate contention on hot paths.
+
+Topic trie provides O(L) matching instead of O(N) subscription scanning. Critical for brokers with many subscriptions.
+
+Zero-copy buffer handling uses `Bytes` for efficient memory management without allocations.
+
+Async I/O prevents blocking operations on network calls. Disk operations use spawn_blocking to avoid blocking the runtime.
+
+Configurable timeouts handle slow clients without affecting fast ones. QoS 0 messages use try_send to drop messages to slow clients.
+
+---
+
+## Error Handling
+
+Robust error handling prevents single client failures from affecting others.
+
+Malformed packets are detected and connections terminated cleanly. Buffer overflow protection with max read buffer size prevents memory exhaustion.
+
+Maximum packet error counter prevents clients from repeatedly sending invalid data. After threshold exceeded, client is disconnected.
+
+---
+
+## Graceful Shutdown
+
+Shutdown signal handling for SIGINT and SIGTERM on Unix systems.
+
+Accept loop stops immediately on shutdown signal. Active sessions complete processing before termination.
+
+Task tracker waits for all client sessions to finish. Will messages are cleared during graceful shutdown to avoid false alarms.
+
+---
+
+<Callout>
+  The event-driven architecture ensures high throughput and low latency for MQTT workloads.
+</Callout>

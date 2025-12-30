@@ -1,0 +1,43 @@
+[package]
+name = "serengeti"
+version = "0.1.0"
+edition = "2021"
+readme = "README.md"
+license = "Apache-2.0"
+description = "Serengeti is a high-performance, plugin-extensible MQTT broker built in Rust that brings the vast, interconnected ecosystem of the African plains to your messaging infrastructure."
+
+[dependencies]
+async-trait = "0.1.83"
+bytes = { version = "1.11.0", features = ["serde"] }
+futures = "0.3"
+conf = "0.4.5"
+papaya = "0.2.3"
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.17"
+tokio = { version = "1.48.0", features = ["full"] }
+tokio-util = { version = "0.7.12", features = ["codec", "rt"] }
+socket2 = "0.5"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.22", features = ["json"] }
+serde_json = "1.0"
+ring = "0.17"
+hex = "0.4"
+rand = "0.8"
+bincode = "1.3"
+redb = "2.1"
+uuid = { version = "1.19.0", features = ["v7", "zerocopy"] }
+
+[dev-dependencies]
+tempfile = "3.14"
+criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
+rumqttc = "0.24"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = 3

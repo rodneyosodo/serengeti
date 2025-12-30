@@ -1,0 +1,45 @@
+{
+  "users": [
+    {
+      "username": "admin",
+      "password": "admin123"
+    },
+    {
+      "username": "sensor",
+      "password": "sensor123"
+    },
+    {
+      "username": "user",
+      "password": "user123"
+    }
+  ],
+  "acls": [
+    {
+      "username": "admin",
+      "permissions": [
+        {
+          "topic": "#",
+          "action": "readwrite"
+        }
+      ]
+    },
+    {
+      "username": "sensor",
+      "permissions": [
+        {
+          "topic": "sensors/#",
+          "action": "write"
+        }
+      ]
+    },
+    {
+      "username": "user",
+      "permissions": [
+        {
+          "topic": "sensors/#",
+          "action": "read"
+        }
+      ]
+    }
+  ]
+}
