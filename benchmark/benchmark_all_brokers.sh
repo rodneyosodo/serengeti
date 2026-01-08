@@ -2,8 +2,8 @@
 # Benchmark all MQTT brokers in compose.yaml
 # Runs load tests on each broker and displays results in a table
 
-COMPOSE_FILE="/home/rodneyosodo/Downloads/files/serengeti/benchmark/compose.yaml"
-LOAD_TEST_SCRIPT="/home/rodneyosodo/Downloads/files/serengeti/benchmark/load_test.sh"
+COMPOSE_FILE="compose.yaml"
+LOAD_TEST_SCRIPT="load_test.sh"
 OUTPUT_DIR="/tmp/mqtt_benchmark_results"
 
 # Clean up function

@@ -141,35 +141,3 @@ The following metrics are collected for each broker:
 5. **Retained Time**: Seconds to receive 1,000 retained messages
 6. **Large Payload Throughput**: Messages/second with 10KB payloads
 7. **Bandwidth**: Megabytes/second with large payloads
-
-## Troubleshooting
-
-### Port conflicts
-
-If you get port conflicts, ensure no other services are using ports 5100-5118.
-
-### Broker not responding
-
-Check if brokers are running:
-
-```bash
-docker compose ps
-```
-
-View broker logs:
-
-```bash
-docker compose logs serengeti-benchmark-serengeti
-```
-
-### Insufficient resources
-
-The benchmark can be resource-intensive. Ensure you have adequate CPU and memory.
-
-## Notes
-
-- Tests use QoS 0 for maximum throughput
-- Large payload tests use 10KB messages
-- Connection tests create 1,000 temporary connections
-- Each broker test takes approximately 1-2 minutes
-- Total benchmark time: ~6-12 minutes for all brokers

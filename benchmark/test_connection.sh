@@ -2,7 +2,7 @@
 # Test MQTT Connection for all brokers in compose.yaml
 # Dynamically extracts ports from compose.yaml
 
-COMPOSE_FILE="/home/rodneyosodo/Downloads/files/serengeti/benchmark/compose.yaml"
+COMPOSE_FILE="compose.yaml"
 BROKER_HOST="localhost"
 TEST_TOPIC="bench/test"
 
