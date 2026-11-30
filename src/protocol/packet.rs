@@ -401,23 +401,22 @@ pub fn validate_topic_filter(topic: &str) -> Result<(), MqttError> {
 
     let bytes = topic.as_bytes();
 
-    if bytes.contains(&b'+') && bytes.contains(&b'#') {
-        let hash_pos = bytes.iter().position(|&b| b == b'#');
-        if let Some(pos) = hash_pos {
-            if pos < bytes.len() - 1 || bytes.contains(&b'+') {
-                return Err(MqttError::MalformedPacket);
-            }
-        }
+    if bytes.contains(&b'+')
+        && bytes.contains(&b'#')
+        && let Some(pos) = bytes.iter().position(|&b| b == b'#')
+        && (pos < bytes.len() - 1 || bytes.contains(&b'+'))
+    {
+        return Err(MqttError::MalformedPacket);
     }
 
-    if bytes.contains(&b'#') {
-        if let Some(pos) = bytes.iter().position(|&b| b == b'#') {
-            if pos != bytes.len() - 1 || (pos > 0 && bytes[pos - 1] != b'/') {
-                return Err(MqttError::MalformedPacket);
-            }
-            if bytes.len() > 1 && bytes[..pos].contains(&b'#') {
-                return Err(MqttError::MalformedPacket);
-            }
+    if bytes.contains(&b'#')
+        && let Some(pos) = bytes.iter().position(|&b| b == b'#')
+    {
+        if pos != bytes.len() - 1 || (pos > 0 && bytes[pos - 1] != b'/') {
+            return Err(MqttError::MalformedPacket);
+        }
+        if bytes.len() > 1 && bytes[..pos].contains(&b'#') {
+            return Err(MqttError::MalformedPacket);
         }
     }
 

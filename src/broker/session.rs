@@ -161,13 +161,13 @@ impl Session {
 
     async fn cleanup(&mut self) {
         if let Some(client_id) = &self.client_id {
-            if let Some(will) = &self.will_message {
-                if let Err(e) = self.execute_will(will).await {
-                    error!(
-                        "Failed to execute Last Will Testament for client '{}': {}",
-                        client_id, e
-                    );
-                }
+            if let Some(will) = &self.will_message
+                && let Err(e) = self.execute_will(will).await
+            {
+                error!(
+                    "Failed to execute Last Will Testament for client '{}': {}",
+                    client_id, e
+                );
             }
             self.state.unregister_client(client_id).await;
 
@@ -351,11 +351,12 @@ impl Session {
             }
             Packet::PubRec { packet_id } => {
                 debug!("PUBREC packet_id={}", packet_id);
-                if let Some(message) = self.qos2_messages.get(&packet_id) {
-                    if self.client_id.is_some() && !self.clean_session {
-                        self.pending_acks
-                            .insert(packet_id, (message.qos, Arc::clone(message)));
-                    }
+                if let Some(message) = self.qos2_messages.get(&packet_id)
+                    && self.client_id.is_some()
+                    && !self.clean_session
+                {
+                    self.pending_acks
+                        .insert(packet_id, (message.qos, Arc::clone(message)));
                 }
                 self.send_packet(Packet::PubRel { packet_id }).await
             }
@@ -430,32 +431,32 @@ impl Session {
             .await;
         self.client_id = Some(actual_client_id.clone());
 
-        if !clean_session {
-            if let Some(session_state) = self.state.get_session_state(&actual_client_id).await {
-                self.in_flight_packet_ids.clear();
-                let messages_to_resend: Vec<_> =
-                    session_state.in_flight_messages.values().cloned().collect();
-                for inflight in messages_to_resend {
-                    let msg = &inflight.message;
-                    let qos = inflight.qos;
-                    if qos != QoS::AtMostOnce {
-                        if let Some(new_packet_id) = self.get_next_packet_id() {
-                            self.pending_acks
-                                .insert(new_packet_id, (qos, Arc::clone(msg)));
-                            let packet = Packet::Publish {
-                                topic: msg.topic.clone(),
-                                qos,
-                                retain: msg.retain,
-                                payload: msg.payload.clone(),
-                                packet_id: Some(new_packet_id),
-                            };
-                            self.send_packet(packet).await?;
-                        } else {
-                            warn!(
-                                "Cannot resend in-flight message: packet IDs exhausted for client '{:?}'",
-                                self.client_id
-                            );
-                        }
+        if !clean_session
+            && let Some(session_state) = self.state.get_session_state(&actual_client_id).await
+        {
+            self.in_flight_packet_ids.clear();
+            let messages_to_resend: Vec<_> =
+                session_state.in_flight_messages.values().cloned().collect();
+            for inflight in messages_to_resend {
+                let msg = &inflight.message;
+                let qos = inflight.qos;
+                if qos != QoS::AtMostOnce {
+                    if let Some(new_packet_id) = self.get_next_packet_id() {
+                        self.pending_acks
+                            .insert(new_packet_id, (qos, Arc::clone(msg)));
+                        let packet = Packet::Publish {
+                            topic: msg.topic.clone(),
+                            qos,
+                            retain: msg.retain,
+                            payload: msg.payload.clone(),
+                            packet_id: Some(new_packet_id),
+                        };
+                        self.send_packet(packet).await?;
+                    } else {
+                        warn!(
+                            "Cannot resend in-flight message: packet IDs exhausted for client '{:?}'",
+                            self.client_id
+                        );
                     }
                 }
             }
@@ -746,14 +747,15 @@ impl Session {
             return Err(MqttError::Disconnected);
         }
 
-        if let (Some(client_id), Some(pid)) = (&self.client_id, packet_id) {
-            if message.qos != QoS::AtMostOnce && !self.clean_session {
-                self.state
-                    .add_in_flight_message(client_id, pid, message.clone(), message.qos)
-                    .await;
-                self.pending_acks
-                    .insert(pid, (message.qos, Arc::clone(&message)));
-            }
+        if let (Some(client_id), Some(pid)) = (&self.client_id, packet_id)
+            && message.qos != QoS::AtMostOnce
+            && !self.clean_session
+        {
+            self.state
+                .add_in_flight_message(client_id, pid, message.clone(), message.qos)
+                .await;
+            self.pending_acks
+                .insert(pid, (message.qos, Arc::clone(&message)));
         }
 
         let packet = Packet::Publish {

@@ -159,7 +159,7 @@ fn bench_router_route(c: &mut Criterion) {
             BenchmarkId::new("qos0", num_subscribers),
             &num_subscribers,
             |b, n| {
-                b.to_async(&rt).iter_batched(
+                b.iter_batched(
                     || {
                         let state = BrokerState::new();
                         let router = Router::new(state.clone(), 5);
@@ -183,10 +183,12 @@ fn bench_router_route(c: &mut Criterion) {
                         });
                         (router, message)
                     },
-                    |(router, message)| async move {
-                        let _ = router
-                            .route_message(&"test/topic".to_string(), message)
-                            .await;
+                    |(router, message)| {
+                        rt.block_on(async {
+                            router
+                                .route_message(&"test/topic".to_string(), message)
+                                .await;
+                        });
                     },
                     criterion::BatchSize::SmallInput,
                 )
@@ -201,7 +203,7 @@ fn bench_retained_storage(c: &mut Criterion) {
     let mut group = c.benchmark_group("retained_storage");
 
     group.bench_function("memory_get_matching_1000", |b| {
-        b.to_async(&rt).iter_batched(
+        b.iter_batched(
             || {
                 let storage = Arc::new(serengeti::storage::RetainedMemoryStorage::new());
                 for i in 0..1000 {
@@ -216,8 +218,10 @@ fn bench_retained_storage(c: &mut Criterion) {
                 }
                 storage
             },
-            |storage| async move {
-                black_box(storage.get_matching("test/retained/#").await.unwrap());
+            |storage| {
+                rt.block_on(async {
+                    black_box(storage.get_matching("test/retained/#").await.unwrap());
+                });
             },
             criterion::BatchSize::SmallInput,
         )

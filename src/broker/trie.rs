@@ -71,14 +71,16 @@ impl TrieNode {
             }
             "+" => {
                 if let Some(node) = &mut self.single_wildcard {
-                    if node.remove(rest, client_id) {
+                    let removed = node.remove(rest, client_id);
+                    if removed {
                         self.single_wildcard = None;
                     }
                 }
             }
             _ => {
                 if let Some(node) = self.children.get_mut(current) {
-                    if node.remove(rest, client_id) {
+                    let removed = node.remove(rest, client_id);
+                    if removed {
                         self.children.remove(current);
                     }
                 }
