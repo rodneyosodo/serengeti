@@ -12,7 +12,7 @@ COPY examples/ ./examples/
 ENV RUSTFLAGS="-C target-cpu=native -C link-arg=-s"
 RUN cargo build --release --locked
 
-FROM alpine:3.23
+FROM alpine:3.24
 
 LABEL org.opencontainers.image.source=https://github.com/rodneyosodo/serengeti
 
