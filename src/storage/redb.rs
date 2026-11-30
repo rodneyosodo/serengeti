@@ -4,7 +4,7 @@ use crate::storage::RetainedStorage;
 use crate::utils::topic_matches;
 use async_trait::async_trait;
 use bincode;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
