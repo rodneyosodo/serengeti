@@ -1,14 +1,14 @@
 #![allow(clippy::redundant_closure)]
 
 use bytes::{Bytes, BytesMut};
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use serengeti::broker::router::Router;
 use serengeti::broker::state::BrokerState;
 use serengeti::broker::trie::TopicTrie;
 use serengeti::protocol::packet::Packet;
 use serengeti::protocol::types::{Message, QoS};
 use serengeti::storage::RetainedStorage;
-use std::sync::Arc;
+use std::{hint::black_box, sync::Arc};
 use tokio::sync::mpsc;
 
 fn bench_trie_find_matching(c: &mut Criterion) {
