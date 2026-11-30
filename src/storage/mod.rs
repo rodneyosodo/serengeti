@@ -9,11 +9,7 @@ use std::sync::Arc;
 #[async_trait]
 pub trait RetainedStorage: Send + Sync {
     /// Store a retained message for a topic
-    async fn store_retained(
-        &mut self,
-        topic: String,
-        message: Arc<Message>,
-    ) -> Result<(), MqttError>;
+    async fn store_retained(&self, topic: String, message: Arc<Message>) -> Result<(), MqttError>;
 
     /// Get a retained message for a topic
     #[allow(dead_code)]
@@ -21,12 +17,12 @@ pub trait RetainedStorage: Send + Sync {
 
     /// Delete a retained message for a topic
     #[allow(dead_code)]
-    async fn delete_retained(&mut self, topic: &str) -> Result<(), MqttError>;
+    async fn delete_retained(&self, topic: &str) -> Result<(), MqttError>;
 
     /// Get all retained messages matching a topic pattern (with wildcards)
     async fn get_matching(&self, pattern: &str) -> Result<Vec<(String, Arc<Message>)>, MqttError>;
 
     /// Clear all retained messages
     #[allow(dead_code)]
-    async fn clear(&mut self) -> Result<(), MqttError>;
+    async fn clear(&self) -> Result<(), MqttError>;
 }

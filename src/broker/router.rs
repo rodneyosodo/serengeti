@@ -18,46 +18,67 @@ impl Router {
     }
 
     pub async fn route_message(&self, topic: &Topic, message: Arc<Message>) {
-        let subscriptions = self.state.subscriptions.read().await;
-        let subscribers: Vec<_> = subscriptions.find_matching(topic).into_iter().collect();
-        drop(subscriptions);
+        let subscribers = {
+            let subscriptions = self.state.subscriptions.read().await;
+            subscriptions.find_matching(topic)
+        };
 
         trace!(
             "Routing message to topic '{}' - {} subscribers",
             topic,
             subscribers.len()
         );
+
+        if subscribers.is_empty() {
+            return;
+        }
+
         for client_id in subscribers {
-            if let Some(sender) = self.state.get_client_sender(&client_id).await {
-                match message.qos {
-                    crate::protocol::types::QoS::AtMostOnce => {
-                        if sender.try_send(Arc::clone(&message)).is_err() {
-                            trace!(
-                                "Channel full for client '{}', QoS 0 message dropped",
-                                client_id
-                            );
-                        }
+            let sender = match self.state.get_client_sender(&client_id).await {
+                Some(s) => s,
+                None => continue,
+            };
+            match message.qos {
+                crate::protocol::types::QoS::AtMostOnce => {
+                    if sender.try_send(Arc::clone(&message)).is_err() {
+                        trace!(
+                            "Channel full for client '{}', QoS 0 message dropped",
+                            client_id
+                        );
                     }
-                    _ => {
-                        match tokio::time::timeout(
-                            Duration::from_secs(self.message_send_timeout),
-                            sender.send(Arc::clone(&message)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => {
-                                warn!(
-                                    "Failed to send QoS {:?} message to client '{}': channel closed",
-                                    message.qos, client_id
-                                );
+                }
+                _ => {
+                    // Fast path: try_send first to avoid timeout overhead for fast subscribers
+                    match sender.try_send(Arc::clone(&message)) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            // Channel full, wait with timeout for QoS 1/2
+                            match tokio::time::timeout(
+                                Duration::from_secs(self.message_send_timeout),
+                                sender.send(Arc::clone(&message)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    warn!(
+                                        "Failed to send QoS {:?} message to client '{}': channel closed",
+                                        message.qos, client_id
+                                    );
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "Timeout sending QoS {:?} message to slow client '{}', dropping message",
+                                        message.qos, client_id
+                                    );
+                                }
                             }
-                            Err(_) => {
-                                warn!(
-                                    "Timeout sending QoS {:?} message to slow client '{}', dropping message",
-                                    message.qos, client_id
-                                );
-                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            warn!(
+                                "Channel closed for client '{}', cannot send QoS {:?} message",
+                                client_id, message.qos
+                            );
                         }
                     }
                 }

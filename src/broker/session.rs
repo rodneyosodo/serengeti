@@ -2,9 +2,7 @@ use crate::auth::AuthManager;
 use crate::broker::router::Router;
 use crate::broker::state::{BrokerState, SessionState};
 use crate::error::MqttError;
-use crate::protocol::packet::{
-    validate_client_id, validate_topic_filter, validate_topic_name, Packet,
-};
+use crate::protocol::packet::{validate_client_id, validate_topic_name, Packet};
 use crate::protocol::types::{ClientId, Message, QoS};
 use bytes::{BufMut, BytesMut};
 use std::collections::HashSet;
@@ -531,8 +529,6 @@ impl Session {
             payload.len()
         );
 
-        validate_topic_name(&topic)?;
-
         if self.auth_manager.is_enabled() {
             // Username must be Some at this point since auth passed during CONNECT
             let username = self
@@ -609,12 +605,6 @@ impl Session {
         let username = self.username.clone().unwrap_or_default();
 
         for (topic, qos) in &topics {
-            if let Err(e) = validate_topic_filter(topic) {
-                warn!("Invalid topic filter in SUBSCRIBE: {} - {}", topic, e);
-                return_codes.put_u8(128);
-                continue;
-            }
-
             let qos_value = *qos as u8;
             if qos_value > 2 {
                 warn!(
@@ -652,6 +642,7 @@ impl Session {
 
     async fn send_retained_messages(&mut self, topic: &str) {
         let retained_messages = self.state.get_matching_retained(topic).await;
+        self.write_buf.clear();
         for retained in retained_messages {
             let packet_id = if retained.qos != QoS::AtMostOnce {
                 self.get_next_packet_id()
@@ -675,18 +666,17 @@ impl Session {
                 packet_id,
             };
 
-            let mut temp_buf = BytesMut::new();
-            packet.encode(&mut temp_buf);
+            let start_len = self.write_buf.len();
+            packet.encode(&mut self.write_buf);
 
-            if self.write_buf.len() + temp_buf.len() > self.max_retained_buffer_size {
+            if self.write_buf.len() > self.max_retained_buffer_size {
+                self.write_buf.truncate(start_len);
                 warn!(
                     "Retained messages buffer would exceed {} bytes, stopping early",
                     self.max_retained_buffer_size
                 );
                 break;
             }
-
-            self.write_buf.extend_from_slice(&temp_buf);
         }
 
         if !self.write_buf.is_empty() {
@@ -706,9 +696,6 @@ impl Session {
 
         if let Some(client_id) = &self.client_id {
             for topic in topics {
-                if let Err(e) = validate_topic_filter(&topic) {
-                    warn!("Invalid topic filter in UNSUBSCRIBE: {} - {}", topic, e);
-                }
                 self.state.remove_subscription(&topic, client_id).await;
             }
         }
@@ -717,9 +704,9 @@ impl Session {
     }
 
     async fn send_packet(&mut self, packet: Packet) -> Result<(), MqttError> {
-        let mut buf = BytesMut::with_capacity(self.write_buf.capacity());
-        packet.encode(&mut buf);
-        self.stream.write_all(&buf).await?;
+        self.write_buf.clear();
+        packet.encode(&mut self.write_buf);
+        self.stream.write_all(&self.write_buf).await?;
         Ok(())
     }
 

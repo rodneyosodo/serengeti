@@ -1,6 +1,17 @@
 use crate::protocol::types::ClientId;
 use std::collections::{HashMap, HashSet};
 
+/// Split a topic string into (current_level, remaining) without allocation.
+/// `remaining` is `None` when there are no more levels, so that empty levels
+/// (e.g. the trailing level of `a/`) are preserved and `a/` stays distinct from `a`.
+#[inline]
+fn split_first(level: &str) -> (&str, Option<&str>) {
+    match level.find('/') {
+        Some(pos) => (&level[..pos], Some(&level[pos + 1..])),
+        None => (level, None),
+    }
+}
+
 /// A node in the topic trie representing one level of the topic hierarchy
 #[derive(Debug, Default)]
 struct TrieNode {
@@ -20,14 +31,13 @@ impl TrieNode {
     }
 
     /// Insert a subscriber into the trie at this node's level
-    fn insert(&mut self, parts: &[&str], client_id: ClientId) {
-        if parts.is_empty() {
+    fn insert(&mut self, remaining: Option<&str>, client_id: ClientId) {
+        let Some(remaining) = remaining else {
             self.subscribers.insert(client_id);
             return;
-        }
+        };
 
-        let current = parts[0];
-        let remaining = &parts[1..];
+        let (current, rest) = split_first(remaining);
 
         match current {
             "#" => {
@@ -37,24 +47,23 @@ impl TrieNode {
                 let node = self
                     .single_wildcard
                     .get_or_insert_with(|| Box::new(TrieNode::new()));
-                node.insert(remaining, client_id);
+                node.insert(rest, client_id);
             }
             _ => {
                 let node = self.children.entry(current.to_string()).or_default();
-                node.insert(remaining, client_id);
+                node.insert(rest, client_id);
             }
         }
     }
 
     /// Remove a subscriber from the trie
-    fn remove(&mut self, parts: &[&str], client_id: &ClientId) -> bool {
-        if parts.is_empty() {
+    fn remove(&mut self, remaining: Option<&str>, client_id: &ClientId) -> bool {
+        let Some(remaining) = remaining else {
             self.subscribers.remove(client_id);
             return self.is_empty();
-        }
+        };
 
-        let current = parts[0];
-        let remaining = &parts[1..];
+        let (current, rest) = split_first(remaining);
 
         match current {
             "#" => {
@@ -62,14 +71,14 @@ impl TrieNode {
             }
             "+" => {
                 if let Some(node) = &mut self.single_wildcard {
-                    if node.remove(remaining, client_id) {
+                    if node.remove(rest, client_id) {
                         self.single_wildcard = None;
                     }
                 }
             }
             _ => {
                 if let Some(node) = self.children.get_mut(current) {
-                    if node.remove(remaining, client_id) {
+                    if node.remove(rest, client_id) {
                         self.children.remove(current);
                     }
                 }
@@ -88,23 +97,22 @@ impl TrieNode {
     }
 
     /// Find all subscribers matching a publish topic
-    fn find_matching(&self, parts: &[&str], result: &mut HashSet<ClientId>) {
+    fn find_matching(&self, remaining: Option<&str>, result: &mut HashSet<ClientId>) {
         result.extend(self.multi_wildcard_subscribers.iter().cloned());
 
-        if parts.is_empty() {
+        let Some(remaining) = remaining else {
             result.extend(self.subscribers.iter().cloned());
             return;
-        }
+        };
 
-        let current = parts[0];
-        let remaining = &parts[1..];
+        let (current, rest) = split_first(remaining);
 
         if let Some(node) = self.children.get(current) {
-            node.find_matching(remaining, result);
+            node.find_matching(rest, result);
         }
 
         if let Some(node) = &self.single_wildcard {
-            node.find_matching(remaining, result);
+            node.find_matching(rest, result);
         }
     }
 }
@@ -124,15 +132,13 @@ impl TopicTrie {
     /// Insert a subscription into the trie
     /// Time complexity: O(L) where L is the number of topic levels
     pub fn insert(&mut self, topic: &str, client_id: ClientId) {
-        let parts: Vec<&str> = topic.split('/').collect();
-        self.root.insert(&parts, client_id);
+        self.root.insert(Some(topic), client_id);
     }
 
     /// Remove a subscription from the trie
     /// Time complexity: O(L) where L is the number of topic levels
     pub fn remove(&mut self, topic: &str, client_id: &ClientId) {
-        let parts: Vec<&str> = topic.split('/').collect();
-        self.root.remove(&parts, client_id);
+        self.root.remove(Some(topic), client_id);
     }
 
     /// Find all clients subscribed to a topic (handles wildcards in subscriptions)
@@ -140,9 +146,8 @@ impl TopicTrie {
     /// In practice, B is small (usually 1-3 branches per level), making this O(L)
     /// This is much better than O(N) linear scan of all subscriptions
     pub fn find_matching(&self, topic: &str) -> Vec<ClientId> {
-        let parts: Vec<&str> = topic.split('/').collect();
         let mut result = HashSet::new();
-        self.root.find_matching(&parts, &mut result);
+        self.root.find_matching(Some(topic), &mut result);
         result.into_iter().collect()
     }
 }
@@ -322,5 +327,19 @@ mod tests {
         assert!(matches.contains(&"wildcard_client".to_string()));
         assert!(matches.contains(&"catch_all".to_string()));
         assert_eq!(matches.len(), 3);
+    }
+
+    #[test]
+    fn test_trailing_slash_is_distinct_level() {
+        let mut trie = TopicTrie::new();
+        trie.insert("a/", "client1".to_string());
+        trie.insert("a", "client2".to_string());
+
+        assert_eq!(trie.find_matching("a/"), vec!["client1".to_string()]);
+        assert_eq!(trie.find_matching("a"), vec!["client2".to_string()]);
+
+        trie.remove("a/", &"client1".to_string());
+        assert!(trie.find_matching("a/").is_empty());
+        assert_eq!(trie.find_matching("a"), vec!["client2".to_string()]);
     }
 }

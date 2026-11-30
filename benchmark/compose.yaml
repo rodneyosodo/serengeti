@@ -11,6 +11,7 @@ configs:
 volumes:
   serengeti-benchmark-mosquitto-data-volume:
   serengeti-benchmark-mosquitto-log-volume:
+  fluxmq-data:
 
 networks:
   serengeti-benchmark-base-net:
@@ -85,3 +86,23 @@ services:
       - 5118:1883
     networks:
       - serengeti-benchmark-base-net
+
+  serengeti-benchmark-fluxmq:
+    image: ghcr.io/absmach/fluxmq:latest
+    container_name: serengeti-benchmark-fluxmq
+    restart: on-failure
+    command: ["--config", "/etc/fluxmq/config.yaml"]
+    ports:
+      - 5119:1883
+      - 5120:1884
+      - 5121:8083
+      - 5122:8084
+      - 5123:8082
+    networks:
+      - serengeti-benchmark-base-net
+    volumes:
+      - ./configs/fluxmq.yaml:/etc/fluxmq/config.yaml:ro
+      - fluxmq-data:/var/lib/fluxmq
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,mode=1777

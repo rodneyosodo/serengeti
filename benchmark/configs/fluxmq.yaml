@@ -1,0 +1,36 @@
+server:
+  tcp:
+    v3:
+      addr: ":1883"
+      protocol: "v3"
+    v5:
+      addr: ":1884"
+      protocol: "v5"
+  websocket:
+    v3:
+      addr: ":8083"
+      path: "/mqtt"
+      protocol: "v3"
+    v5:
+      addr: ":8084"
+      path: "/mqtt"
+      protocol: "v5"
+  admin_api_addr: ":8082"
+
+cluster:
+  enabled: false
+
+storage:
+  type: "badger"
+  badger_dir: "/var/lib/fluxmq/data"
+
+broker:
+  async_fan_out: false
+  fan_out_workers: 0
+
+session:
+  inflight_overflow: 0
+  pending_queue_size: 1000
+
+log:
+  level: "info"

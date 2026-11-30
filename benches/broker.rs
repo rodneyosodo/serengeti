@@ -1,0 +1,238 @@
+#![allow(clippy::redundant_closure)]
+
+use bytes::{Bytes, BytesMut};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use serengeti::broker::router::Router;
+use serengeti::broker::state::BrokerState;
+use serengeti::broker::trie::TopicTrie;
+use serengeti::protocol::packet::Packet;
+use serengeti::protocol::types::{Message, QoS};
+use serengeti::storage::RetainedStorage;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+fn bench_trie_find_matching(c: &mut Criterion) {
+    let mut group = c.benchmark_group("topic_trie_find_matching");
+
+    for num_subs in [100, 1000, 10000] {
+        let mut trie = TopicTrie::new();
+        for i in 0..num_subs {
+            trie.insert(&format!("home/room{}/temp", i), format!("client{}", i));
+        }
+        trie.insert("home/+/temp", "wildcard_client".to_string());
+        trie.insert("home/#", "catch_all".to_string());
+
+        group.bench_with_input(BenchmarkId::new("match", num_subs), &num_subs, |b, _| {
+            b.iter(|| {
+                black_box(trie.find_matching("home/room500/temp"));
+            })
+        });
+    }
+    group.finish();
+}
+
+fn bench_trie_insert(c: &mut Criterion) {
+    let mut group = c.benchmark_group("topic_trie_insert");
+
+    for num_subs in [100, 1000, 10000] {
+        group.bench_with_input(BenchmarkId::new("insert", num_subs), &num_subs, |b, n| {
+            b.iter_batched(
+                || TopicTrie::new(),
+                |mut trie| {
+                    for i in 0..*n {
+                        trie.insert(&format!("home/room{}/temp", i), format!("client{}", i));
+                    }
+                    black_box(trie);
+                },
+                criterion::BatchSize::SmallInput,
+            )
+        });
+    }
+    group.finish();
+}
+
+fn bench_packet_encode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("packet_encode");
+
+    let packets = vec![
+        (
+            "connack",
+            Packet::ConnAck {
+                session_present: false,
+                return_code: 0,
+            },
+        ),
+        ("puback", Packet::PubAck { packet_id: 42 }),
+        ("pingresp", Packet::PingResp),
+        (
+            "publish_qos0_small",
+            Packet::Publish {
+                topic: "test/topic".to_string(),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                payload: Bytes::from_static(b"hello"),
+                packet_id: None,
+            },
+        ),
+        (
+            "publish_qos1_small",
+            Packet::Publish {
+                topic: "test/topic".to_string(),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                payload: Bytes::from_static(b"hello"),
+                packet_id: Some(42),
+            },
+        ),
+        (
+            "publish_qos0_10kb",
+            Packet::Publish {
+                topic: "test/topic".to_string(),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                payload: Bytes::from(vec![0u8; 10240]),
+                packet_id: None,
+            },
+        ),
+    ];
+
+    for (name, packet) in packets {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut buf = BytesMut::with_capacity(1024);
+                black_box(&packet).encode(&mut buf);
+                black_box(buf);
+            })
+        });
+    }
+    group.finish();
+}
+
+fn bench_packet_decode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("packet_decode");
+
+    let mut encode_buf = BytesMut::new();
+    Packet::Publish {
+        topic: "test/topic".to_string(),
+        qos: QoS::AtMostOnce,
+        retain: false,
+        payload: Bytes::from_static(b"hello"),
+        packet_id: None,
+    }
+    .encode(&mut encode_buf);
+    let encoded_publish = encode_buf.freeze();
+
+    let mut encode_buf = BytesMut::new();
+    Packet::Connect {
+        keep_alive: 60,
+        client_id: "test_client".to_string(),
+        clean_session: true,
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        will: None,
+    }
+    .encode(&mut encode_buf);
+    let encoded_connect = encode_buf.freeze();
+
+    group.bench_function("publish_qos0", |b| {
+        b.iter(|| {
+            let mut buf = BytesMut::from(&black_box(&encoded_publish)[..]);
+            let _ = Packet::decode(&mut buf);
+        })
+    });
+
+    group.bench_function("connect", |b| {
+        b.iter(|| {
+            let mut buf = BytesMut::from(&black_box(&encoded_connect)[..]);
+            let _ = Packet::decode(&mut buf);
+        })
+    });
+    group.finish();
+}
+
+fn bench_router_route(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut group = c.benchmark_group("router_route_message");
+
+    for num_subscribers in [1, 10, 100] {
+        group.bench_with_input(
+            BenchmarkId::new("qos0", num_subscribers),
+            &num_subscribers,
+            |b, n| {
+                b.to_async(&rt).iter_batched(
+                    || {
+                        let state = BrokerState::new();
+                        let router = Router::new(state.clone(), 5);
+                        for i in 0..*n {
+                            let (tx, _rx) = mpsc::channel::<Arc<Message>>(1024);
+                            rt.block_on(async {
+                                state.register_client(format!("client{}", i), tx).await;
+                                state
+                                    .add_subscription(
+                                        "test/topic".to_string(),
+                                        format!("client{}", i),
+                                    )
+                                    .await;
+                            });
+                        }
+                        let message = Arc::new(Message {
+                            topic: "test/topic".to_string(),
+                            payload: Bytes::from_static(b"hello"),
+                            qos: QoS::AtMostOnce,
+                            retain: false,
+                        });
+                        (router, message)
+                    },
+                    |(router, message)| async move {
+                        let _ = router
+                            .route_message(&"test/topic".to_string(), message)
+                            .await;
+                    },
+                    criterion::BatchSize::SmallInput,
+                )
+            },
+        );
+    }
+    group.finish();
+}
+
+fn bench_retained_storage(c: &mut Criterion) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut group = c.benchmark_group("retained_storage");
+
+    group.bench_function("memory_get_matching_1000", |b| {
+        b.to_async(&rt).iter_batched(
+            || {
+                let storage = Arc::new(serengeti::storage::RetainedMemoryStorage::new());
+                for i in 0..1000 {
+                    let msg = Arc::new(Message {
+                        topic: format!("test/retained/{}", i),
+                        payload: Bytes::from_static(b"data"),
+                        qos: QoS::AtMostOnce,
+                        retain: true,
+                    });
+                    let _ =
+                        rt.block_on(storage.store_retained(format!("test/retained/{}", i), msg));
+                }
+                storage
+            },
+            |storage| async move {
+                black_box(storage.get_matching("test/retained/#").await.unwrap());
+            },
+            criterion::BatchSize::SmallInput,
+        )
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_trie_find_matching,
+    bench_trie_insert,
+    bench_packet_encode,
+    bench_packet_decode,
+    bench_router_route,
+    bench_retained_storage,
+);
+criterion_main!(benches);

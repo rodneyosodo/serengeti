@@ -3,13 +3,14 @@ use crate::storage::RetainedStorage;
 
 pub mod router;
 mod session;
-mod state;
-mod trie;
+pub mod state;
+pub mod trie;
 
 pub use session::Session;
 pub use state::BrokerState;
 
 use socket2::{Domain, Protocol, Socket, Type};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -29,7 +30,7 @@ impl Broker {
         }
     }
 
-    pub fn with_storage(storage: Box<dyn RetainedStorage + Send + Sync>) -> Self {
+    pub fn with_storage(storage: Arc<dyn RetainedStorage + Send + Sync>) -> Self {
         Self {
             state: BrokerState::with_storage(storage),
             auth_manager: AuthManager::new(),
@@ -38,7 +39,7 @@ impl Broker {
 
     pub fn with_auth_and_storage(
         auth_manager: AuthManager,
-        storage: Box<dyn RetainedStorage + Send + Sync>,
+        storage: Arc<dyn RetainedStorage + Send + Sync>,
     ) -> Self {
         Self {
             state: BrokerState::with_storage(storage),
@@ -169,14 +170,14 @@ mod tests {
 
     #[test]
     fn test_broker_with_storage() {
-        let storage = Box::new(crate::storage::RetainedMemoryStorage::new());
+        let storage = Arc::new(crate::storage::RetainedMemoryStorage::new());
         let _broker = Broker::with_storage(storage);
     }
 
     #[test]
     fn test_broker_with_auth_and_storage() {
         let auth_manager = crate::auth::AuthManager::new();
-        let storage = Box::new(crate::storage::RetainedMemoryStorage::new());
+        let storage = Arc::new(crate::storage::RetainedMemoryStorage::new());
         let _broker = Broker::with_auth_and_storage(auth_manager, storage);
     }
 }

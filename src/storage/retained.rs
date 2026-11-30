@@ -54,11 +54,7 @@ impl Default for RetainedMemoryStorage {
 
 #[async_trait]
 impl RetainedStorage for RetainedMemoryStorage {
-    async fn store_retained(
-        &mut self,
-        topic: String,
-        message: Arc<Message>,
-    ) -> Result<(), MqttError> {
+    async fn store_retained(&self, topic: String, message: Arc<Message>) -> Result<(), MqttError> {
         let guard = self.storage.pin();
         guard.insert(topic, message);
         Ok(())
@@ -69,7 +65,7 @@ impl RetainedStorage for RetainedMemoryStorage {
         Ok(guard.get(topic).map(Arc::clone))
     }
 
-    async fn delete_retained(&mut self, topic: &str) -> Result<(), MqttError> {
+    async fn delete_retained(&self, topic: &str) -> Result<(), MqttError> {
         let guard = self.storage.pin();
         guard.remove(topic);
         Ok(())
@@ -88,7 +84,7 @@ impl RetainedStorage for RetainedMemoryStorage {
         Ok(matching)
     }
 
-    async fn clear(&mut self) -> Result<(), MqttError> {
+    async fn clear(&self) -> Result<(), MqttError> {
         let guard = self.storage.pin();
         guard.clear();
         Ok(())
@@ -102,7 +98,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_store_and_get_retained() {
-        let mut storage = RetainedMemoryStorage::new();
+        let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
             topic: "test/topic".to_string(),
@@ -130,7 +126,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_retained() {
-        let mut storage = RetainedMemoryStorage::new();
+        let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
             topic: "test/topic".to_string(),
@@ -151,7 +147,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_matching_exact() {
-        let mut storage = RetainedMemoryStorage::new();
+        let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
             topic: "test/topic".to_string(),
@@ -172,7 +168,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_matching_single_wildcard() {
-        let mut storage = RetainedMemoryStorage::new();
+        let storage = RetainedMemoryStorage::new();
 
         let message1 = Arc::new(Message {
             topic: "home/kitchen/temp".to_string(),
@@ -203,7 +199,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_matching_multi_wildcard() {
-        let mut storage = RetainedMemoryStorage::new();
+        let storage = RetainedMemoryStorage::new();
 
         let message1 = Arc::new(Message {
             topic: "home/kitchen/temp".to_string(),
@@ -234,7 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_clear_retained() {
-        let mut storage = RetainedMemoryStorage::new();
+        let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
             topic: "test/topic".to_string(),

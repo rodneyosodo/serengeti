@@ -1,20 +1,13 @@
-mod auth;
-mod broker;
-mod config;
-mod error;
-mod protocol;
-mod storage;
-mod utils;
+use serengeti::auth::AuthManager;
+use serengeti::broker::Broker;
+use serengeti::config::Config;
+use serengeti::storage::{RedbStorage, RetainedMemoryStorage};
 
-use auth::AuthManager;
 use conf::Conf;
-use config::Config;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-
-use crate::broker::Broker;
-use crate::storage::{RedbStorage, RetainedMemoryStorage};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,16 +23,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let address = format!("{}:{}", config.host, config.port);
 
-    let storage: Box<dyn crate::storage::RetainedStorage + Send + Sync> =
+    let storage: Arc<dyn serengeti::storage::RetainedStorage + Send + Sync> =
         match config.storage.to_lowercase().as_str() {
             "redb" => {
                 let path = PathBuf::from(&config.storage_path);
                 info!("Initializing Redb storage at {:?}", path);
-                Box::new(RedbStorage::new(path)?)
+                Arc::new(RedbStorage::new(path)?)
             }
             _ => {
                 info!("Initializing in-memory storage");
-                Box::new(RetainedMemoryStorage::new())
+                Arc::new(RetainedMemoryStorage::new())
             }
         };
 

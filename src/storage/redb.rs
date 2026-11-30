@@ -66,11 +66,7 @@ impl RedbStorage {
 
 #[async_trait]
 impl RetainedStorage for RedbStorage {
-    async fn store_retained(
-        &mut self,
-        topic: String,
-        message: Arc<Message>,
-    ) -> Result<(), MqttError> {
+    async fn store_retained(&self, topic: String, message: Arc<Message>) -> Result<(), MqttError> {
         let stored: StoredMessage = (message.as_ref()).into();
         let serialized = bincode::serialize(&stored)
             .map_err(|e| MqttError::ConfigError(format!("Failed to serialize message: {}", e)))?;
@@ -136,7 +132,7 @@ impl RetainedStorage for RedbStorage {
         .map_err(|e| MqttError::Io(std::io::Error::other(e)))?
     }
 
-    async fn delete_retained(&mut self, topic: &str) -> Result<(), MqttError> {
+    async fn delete_retained(&self, topic: &str) -> Result<(), MqttError> {
         let topic = topic.to_string();
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
@@ -211,7 +207,7 @@ impl RetainedStorage for RedbStorage {
         .map_err(|e| MqttError::Io(std::io::Error::other(e)))?
     }
 
-    async fn clear(&mut self) -> Result<(), MqttError> {
+    async fn clear(&self) -> Result<(), MqttError> {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             let db = db.blocking_lock();
@@ -270,7 +266,7 @@ mod tests {
         let path = temp_dir.path();
         let db_path = path.join("test.redb");
 
-        let mut storage = RedbStorage::new(db_path).unwrap();
+        let storage = RedbStorage::new(db_path).unwrap();
 
         let message = Arc::new(Message {
             topic: "test/topic".to_string(),
@@ -297,7 +293,7 @@ mod tests {
         let path = temp_dir.path();
         let db_path = path.join("test.redb");
 
-        let mut storage = RedbStorage::new(db_path).unwrap();
+        let storage = RedbStorage::new(db_path).unwrap();
 
         storage
             .store_retained(
@@ -336,7 +332,7 @@ mod tests {
         let db_path = path.join("test.redb");
 
         {
-            let mut storage = RedbStorage::new(&db_path).unwrap();
+            let storage = RedbStorage::new(&db_path).unwrap();
 
             storage
                 .store_retained(
@@ -368,7 +364,7 @@ mod tests {
         let path = temp_dir.path();
         let db_path = path.join("test.redb");
 
-        let mut storage = RedbStorage::new(db_path).unwrap();
+        let storage = RedbStorage::new(db_path).unwrap();
 
         storage
             .store_retained(
@@ -398,7 +394,7 @@ mod tests {
         let path = temp_dir.path();
         let db_path = path.join("test.redb");
 
-        let mut storage = RedbStorage::new(db_path).unwrap();
+        let storage = RedbStorage::new(db_path).unwrap();
 
         storage
             .store_retained(

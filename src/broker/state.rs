@@ -39,7 +39,8 @@ pub struct BrokerState {
     // Clients uses lock-free papaya::HashMap for best concurrent performance
     pub(crate) clients: Arc<HashMap<ClientId, mpsc::Sender<Arc<Message>>>>,
 
-    pub(crate) retained_storage: Arc<RwLock<Box<dyn RetainedStorage + Send + Sync>>>,
+    // Lock-free retained storage - no RwLock needed since the trait uses &self
+    pub(crate) retained_storage: Arc<dyn RetainedStorage + Send + Sync>,
 
     // Session state for QoS redelivery
     pub(crate) sessions: Arc<RwLock<StdHashMap<ClientId, SessionState>>>,
@@ -47,14 +48,14 @@ pub struct BrokerState {
 
 impl BrokerState {
     pub fn new() -> Self {
-        Self::with_storage(Box::new(crate::storage::RetainedMemoryStorage::new()))
+        Self::with_storage(Arc::new(crate::storage::RetainedMemoryStorage::new()))
     }
 
-    pub fn with_storage(storage: Box<dyn RetainedStorage + Send + Sync>) -> Self {
+    pub fn with_storage(storage: Arc<dyn RetainedStorage + Send + Sync>) -> Self {
         Self {
             subscriptions: Arc::new(RwLock::new(TopicTrie::new())),
             clients: Arc::new(HashMap::new()),
-            retained_storage: Arc::new(RwLock::new(storage)),
+            retained_storage: storage,
             sessions: Arc::new(RwLock::new(StdHashMap::new())),
         }
     }
@@ -89,18 +90,15 @@ impl BrokerState {
     }
 
     pub async fn store_retained(&self, topic: Topic, message: Arc<Message>) {
-        let mut storage = self.retained_storage.write().await;
-        let _ = storage.store_retained(topic, message).await;
+        let _ = self.retained_storage.store_retained(topic, message).await;
     }
 
     pub async fn delete_retained(&self, topic: &Topic) {
-        let mut storage = self.retained_storage.write().await;
-        let _ = storage.delete_retained(topic).await;
+        let _ = self.retained_storage.delete_retained(topic).await;
     }
 
     pub async fn get_matching_retained(&self, subscription: &str) -> Vec<Arc<Message>> {
-        let storage = self.retained_storage.read().await;
-        match storage.get_matching(subscription).await {
+        match self.retained_storage.get_matching(subscription).await {
             Ok(matching) => matching.into_iter().map(|(_, msg)| msg).collect(),
             Err(_) => Vec::new(),
         }
