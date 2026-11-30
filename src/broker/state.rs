@@ -4,7 +4,7 @@ use crate::storage::RetainedStorage;
 use papaya::HashMap;
 use std::collections::HashMap as StdHashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{RwLock, mpsc};
 use tracing::debug;
 
 #[derive(Clone)]

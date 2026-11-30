@@ -1,7 +1,7 @@
 #![allow(clippy::redundant_closure)]
 
 use bytes::{Bytes, BytesMut};
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use serengeti::broker::router::Router;
 use serengeti::broker::state::BrokerState;
 use serengeti::broker::trie::TopicTrie;

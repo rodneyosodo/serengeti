@@ -2,7 +2,7 @@ use crate::auth::AuthManager;
 use crate::broker::router::Router;
 use crate::broker::state::{BrokerState, SessionState};
 use crate::error::MqttError;
-use crate::protocol::packet::{validate_client_id, validate_topic_name, Packet};
+use crate::protocol::packet::{Packet, validate_client_id, validate_topic_name};
 use crate::protocol::types::{ClientId, Message, QoS};
 use bytes::{BufMut, BytesMut};
 use std::collections::HashSet;
@@ -452,9 +452,9 @@ impl Session {
                             self.send_packet(packet).await?;
                         } else {
                             warn!(
-                            "Cannot resend in-flight message: packet IDs exhausted for client '{:?}'",
-                            self.client_id
-                        );
+                                "Cannot resend in-flight message: packet IDs exhausted for client '{:?}'",
+                                self.client_id
+                            );
                         }
                     }
                 }
