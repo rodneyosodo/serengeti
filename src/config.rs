@@ -2,7 +2,11 @@ use conf::Conf;
 use tracing::Level;
 
 #[derive(Conf, Debug)]
-#[conf(env_prefix = "SERENGETI_")]
+#[conf(
+    env_prefix = "SERENGETI_",
+    about = "High-performance MQTT 3.1.1 broker",
+    version
+)]
 pub struct Config {
     #[arg(short = 'H', long = "host", env = "HOST", default_value = "0.0.0.0")]
     pub host: String,

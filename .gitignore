@@ -31,3 +31,7 @@ auth.json
 
 # Benchmark Results
 *.txt
+
+# Generated CLI documentation
+/completions/
+/man/

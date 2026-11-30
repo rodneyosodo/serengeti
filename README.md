@@ -36,6 +36,13 @@ cargo test                    # Run tests
 cargo run -- --log-level debug  # Dev mode
 ```
 
+Shell completions and a man page are generated from the CLI definition:
+
+```bash
+cargo run --example generate-completions -- completions
+cargo run --example generate-man-page -- man/serengeti.1
+```
+
 ## Benchmarks
 
 | Metric                   | Unit     | Description                                          |

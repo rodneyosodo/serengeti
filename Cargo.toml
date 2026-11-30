@@ -10,7 +10,7 @@ description = "Serengeti is a high-performance, plugin-extensible MQTT broker bu
 [dependencies]
 async-trait = "0.1.92"
 bytes = { version = "1.12.2", features = ["serde"] }
-conf = "0.4.5"
+conf = { version = "0.4.5", features = ["completion"] }
 papaya = "0.2.5"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
@@ -25,6 +25,7 @@ redb = "2.6"
 uuid = { version = "1.29.3", features = ["v7", "zerocopy"] }
 
 [dev-dependencies]
+clap_mangen = "0.3.4"
 tempfile = "3.27"
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 rumqttc = "0.24"
