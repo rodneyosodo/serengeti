@@ -1,0 +1,353 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 3
+  CARGO_HTTP_TIMEOUT: 60
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  IMAGE: ghcr.io/rodneyosodo/serengeti
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Tag matches Cargo.toml
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          tag="${TAG#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "releasing serengeti $version"
+
+      - name: Format
+        run: cargo fmt --package serengeti -- --check
+
+      - name: Test
+        run: cargo test --all-targets --locked
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+  binaries:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Build
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          ext=""
+          if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+          mkdir -p dist
+          cp "target/${target}/release/serengeti${ext}" "dist/serengeti-${target}${ext}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: serengeti-${{ matrix.target }}
+          path: dist/serengeti-${{ matrix.target }}*
+          if-no-files-found: error
+
+  package:
+    name: Package archives
+    needs: binaries
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          path: binaries
+          merge-multiple: true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            x86_64-pc-windows-msvc
+            aarch64-apple-darwin
+            x86_64-apple-darwin
+          )
+          mkdir -p dist
+          for target in "${targets[@]}"; do
+            name="serengeti-${version}-${target}"
+            stage="dist/${name}"
+            mkdir -p "$stage"
+            ext=""
+            if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+            install -Dm755 "binaries/serengeti-${target}${ext}" "$stage/serengeti${ext}"
+            install -Dm644 LICENSE README.md example-auth.json "$stage/"
+            cargo run --locked --example generate-completions -- "$stage/completions"
+            if [[ "$target" == *windows* ]]; then
+              archive="${name}.zip"
+              ( cd dist && zip -qr "$archive" "$name" )
+            else
+              cargo run --locked --example generate-man-page -- "$stage/man/serengeti.1"
+              archive="${name}.tar.gz"
+              tar -C dist -czf "dist/$archive" "$name"
+            fi
+            ( cd dist && sha256sum "$archive" > "${archive}.sha256" )
+          done
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: serengeti-packages
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  image:
+    name: Publish image
+    needs: verify
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Compute metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Publish GitHub release
+    needs: [package, image]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: serengeti-packages
+          path: dist
+          merge-multiple: true
+
+      - name: Source archive and checksums
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          git archive --format=tar.gz --prefix="serengeti-${version}/" \
+            -o "dist/serengeti-${version}-source.tar.gz" HEAD
+          ( cd dist && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS )
+          cat dist/SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          cat > release-notes.md <<EOF
+          Serengeti is a high-performance MQTT 3.1.1 broker built in Rust.
+
+          ## Docker
+
+          \`\`\`sh
+          docker run --rm -p 1883:1883 ${IMAGE}:${version}
+          \`\`\`
+
+          Multi-platform image: \`${IMAGE}:${version}\` and \`${IMAGE}:latest\` (linux/amd64, linux/arm64).
+
+          ## Binaries
+
+          | Platform            | Archive                                              |
+          | ------------------- | ---------------------------------------------------- |
+          | Linux (x86-64)      | \`serengeti-${version}-x86_64-unknown-linux-gnu.tar.gz\` |
+          | Linux (ARM64)       | \`serengeti-${version}-aarch64-unknown-linux-gnu.tar.gz\` |
+          | Windows (x86-64)    | \`serengeti-${version}-x86_64-pc-windows-msvc.zip\`      |
+          | macOS (Apple silicon) | \`serengeti-${version}-aarch64-apple-darwin.tar.gz\`   |
+          | macOS (Intel)       | \`serengeti-${version}-x86_64-apple-darwin.tar.gz\`     |
+
+          Extract the archive for your platform and run the broker inside it:
+
+          \`\`\`sh
+          tar -xzf serengeti-${version}-x86_64-unknown-linux-gnu.tar.gz
+          cd serengeti-${version}-x86_64-unknown-linux-gnu
+          ./serengeti
+          \`\`\`
+
+          On Windows, use PowerShell:
+
+          \`\`\`powershell
+          Expand-Archive serengeti-${version}-x86_64-pc-windows-msvc.zip
+          cd serengeti-${version}-x86_64-pc-windows-msvc
+          .\\serengeti.exe
+          \`\`\`
+
+          Verify the download against \`SHA256SUMS\`:
+
+          \`\`\`sh
+          sha256sum --ignore-missing -c SHA256SUMS
+          \`\`\`
+
+          On Windows: \`certutil -hashfile serengeti-${version}-x86_64-pc-windows-msvc.zip SHA256\`.
+
+          Archives include shell completions (bash, elvish, fish, powershell, zsh) in
+          \`completions/\`; Unix archives also include \`man/serengeti.1\`.
+          The Docker image remains Linux-only (amd64 and arm64).
+
+          Configuration is read from \`SERENGETI_*\` environment variables or CLI flags
+          (see \`README.md\`). For example, to enable authentication and Redb persistence:
+
+          \`\`\`sh
+          ./serengeti --enable-auth --auth-file example-auth.json --storage redb --port 1883
+          \`\`\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS \
+              --verify-tag \
+              --title "serengeti ${version}" \
+              --notes-file release-notes.md
+          fi
