@@ -1,7 +1,9 @@
 VERSION ?= $(shell grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+REVISION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+CREATED ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 DOCKER_IMAGE_NAME_PREFIX ?= ghcr.io/rodneyosodo/serengeti
 
-.PHONY: all clean docker docker_push latest release
+.PHONY: all clean docker docker_push latest release print-meta
 
 all: build
 
@@ -18,9 +20,17 @@ clean:
 	rm -rf target
 	cargo clean
 
+print-meta:
+	@echo "version=$(VERSION)"
+	@echo "revision=$(REVISION)"
+	@echo "created=$(CREATED)"
+
 define make_docker
 	docker build \
 		--no-cache \
+		--build-arg VERSION=$(VERSION) \
+		--build-arg REVISION=$(REVISION) \
+		--build-arg CREATED=$(CREATED) \
 		-t $(DOCKER_IMAGE_NAME_PREFIX):latest \
 		-t $(DOCKER_IMAGE_NAME_PREFIX):$(VERSION) \
 		-f Dockerfile .

@@ -223,7 +223,7 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          make -s print-meta VERSION="${TAG#v}" REVISION="$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -244,6 +244,10 @@ jobs:
           context: .
           file: Dockerfile
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ steps.meta.outputs.revision }}
+            CREATED=${{ steps.meta.outputs.created }}
           push: true
           tags: |
             ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
