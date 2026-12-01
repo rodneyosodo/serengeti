@@ -70,6 +70,8 @@ Maintains session state for persistent sessions including in-flight messages and
 
 Implements keepalive timeout monitoring with configurable intervals. Disconnects clients that fail to send PINGREQ within the keepalive window.
 
+Connections with no subscriptions and no QoS state are parked after a short idle period. Parking keeps only the socket and the minimal session metadata in a shared task — no Tokio task, full session allocation, mpsc channel or per-connection socket registration. The connection is promoted back to a normal session as soon as bytes arrive.
+
 ---
 
 ## State

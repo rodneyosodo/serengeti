@@ -1,6 +1,8 @@
 use crate::auth::AuthManager;
 use crate::storage::RetainedStorage;
+use parking::{Incoming, IncomingQueue, ParkingLot};
 
+pub mod parking;
 pub mod router;
 mod session;
 pub mod state;
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 #[derive(Clone)]
 pub struct Broker {
@@ -80,11 +82,21 @@ impl Broker {
         info!("MQTT Broker listening on {}", addr);
 
         let task_tracker = TaskTracker::new();
+        let parking = ParkingLot::new(
+            self.state.clone(),
+            buffer_size,
+            max_read_buffer_size,
+            max_retained_buffer_size,
+            max_packet_errors,
+            message_send_timeout,
+            self.auth_manager.clone(),
+            shutdown_token.clone(),
+            task_tracker.clone(),
+        );
+        let park_tx = parking.sender();
 
         tokio::select! {
-            result = self.accept_loop(&listener,
-                buffer_size, max_read_buffer_size, max_retained_buffer_size, max_packet_errors, message_send_timeout,
-                &task_tracker, shutdown_token.clone()) => {
+            result = self.accept_loop(&listener, shutdown_token.clone(), park_tx) => {
                 result?;
             }
             _ = shutdown_token.cancelled() => {
@@ -96,22 +108,17 @@ impl Broker {
 
         info!("Waiting for all active sessions to complete...");
         task_tracker.wait().await;
+        parking.wait().await;
 
         info!("All sessions completed");
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn accept_loop(
         &self,
         listener: &TcpListener,
-        buffer_size: usize,
-        max_read_buffer_size: usize,
-        max_retained_buffer_size: usize,
-        max_packet_errors: usize,
-        message_send_timeout: usize,
-        task_tracker: &TaskTracker,
         shutdown_token: CancellationToken,
+        park_tx: Arc<IncomingQueue>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::select! {
@@ -123,20 +130,10 @@ impl Broker {
                     }
 
                     debug!("New connection from {}", client_addr);
-
-                    let state = self.state.clone();
-                    let auth_manager = self.auth_manager.clone();
-                    let session_token = shutdown_token.clone();
-
-                    task_tracker.spawn(async move {
-                        let session = Session::new(socket, state,
-                            buffer_size, max_read_buffer_size, max_retained_buffer_size, max_packet_errors, message_send_timeout,
-                            auth_manager, session_token);
-                        if let Err(e) = session.run().await {
-                            error!("Session error from {}: {}", client_addr, e);
-                        }
-                        debug!("Session from {} terminated", client_addr);
-                    });
+                    match socket.into_std() {
+                        Ok(stream) => park_tx.push(Incoming::Raw { stream }),
+                        Err(e) => debug!("Failed to convert socket for {}: {}", client_addr, e),
+                    }
                 }
                 _ = shutdown_token.cancelled() => {
                     info!("Shutdown signal received in accept loop");

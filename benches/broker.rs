@@ -17,10 +17,10 @@ fn bench_trie_find_matching(c: &mut Criterion) {
     for num_subs in [100, 1000, 10000] {
         let mut trie = TopicTrie::new();
         for i in 0..num_subs {
-            trie.insert(&format!("home/room{}/temp", i), format!("client{}", i));
+            trie.insert(&format!("home/room{}/temp", i), &format!("client{}", i));
         }
-        trie.insert("home/+/temp", "wildcard_client".to_string());
-        trie.insert("home/#", "catch_all".to_string());
+        trie.insert("home/+/temp", "wildcard_client");
+        trie.insert("home/#", "catch_all");
 
         group.bench_with_input(BenchmarkId::new("match", num_subs), &num_subs, |b, _| {
             b.iter(|| {
@@ -40,7 +40,7 @@ fn bench_trie_insert(c: &mut Criterion) {
                 || TopicTrie::new(),
                 |mut trie| {
                     for i in 0..*n {
-                        trie.insert(&format!("home/room{}/temp", i), format!("client{}", i));
+                        trie.insert(&format!("home/room{}/temp", i), &format!("client{}", i));
                     }
                     black_box(trie);
                 },
@@ -67,7 +67,7 @@ fn bench_packet_encode(c: &mut Criterion) {
         (
             "publish_qos0_small",
             Packet::Publish {
-                topic: "test/topic".to_string(),
+                topic: Arc::from("test/topic"),
                 qos: QoS::AtMostOnce,
                 retain: false,
                 payload: Bytes::from_static(b"hello"),
@@ -77,7 +77,7 @@ fn bench_packet_encode(c: &mut Criterion) {
         (
             "publish_qos1_small",
             Packet::Publish {
-                topic: "test/topic".to_string(),
+                topic: Arc::from("test/topic"),
                 qos: QoS::AtLeastOnce,
                 retain: false,
                 payload: Bytes::from_static(b"hello"),
@@ -87,7 +87,7 @@ fn bench_packet_encode(c: &mut Criterion) {
         (
             "publish_qos0_10kb",
             Packet::Publish {
-                topic: "test/topic".to_string(),
+                topic: Arc::from("test/topic"),
                 qos: QoS::AtMostOnce,
                 retain: false,
                 payload: Bytes::from(vec![0u8; 10240]),
@@ -113,7 +113,7 @@ fn bench_packet_decode(c: &mut Criterion) {
 
     let mut encode_buf = BytesMut::new();
     Packet::Publish {
-        topic: "test/topic".to_string(),
+        topic: Arc::from("test/topic"),
         qos: QoS::AtMostOnce,
         retain: false,
         payload: Bytes::from_static(b"hello"),
@@ -162,9 +162,9 @@ fn bench_router_route(c: &mut Criterion) {
                 b.iter_batched(
                     || {
                         let state = BrokerState::new();
-                        let router = Router::new(state.clone(), 5);
+                        let router = Router::new(5);
                         for i in 0..*n {
-                            let (tx, _rx) = mpsc::channel::<Arc<Message>>(1024);
+                            let (tx, _rx) = mpsc::channel(1024);
                             rt.block_on(async {
                                 state.register_client(format!("client{}", i), tx).await;
                                 state
@@ -176,18 +176,16 @@ fn bench_router_route(c: &mut Criterion) {
                             });
                         }
                         let message = Arc::new(Message {
-                            topic: "test/topic".to_string(),
+                            topic: Arc::from("test/topic"),
                             payload: Bytes::from_static(b"hello"),
                             qos: QoS::AtMostOnce,
                             retain: false,
                         });
-                        (router, message)
+                        (router, state, message)
                     },
-                    |(router, message)| {
+                    |(router, state, message)| {
                         rt.block_on(async {
-                            router
-                                .route_message(&"test/topic".to_string(), message)
-                                .await;
+                            router.route_message(&state, "test/topic", message).await;
                         });
                     },
                     criterion::BatchSize::SmallInput,
@@ -208,13 +206,14 @@ fn bench_retained_storage(c: &mut Criterion) {
                 let storage = Arc::new(serengeti::storage::RetainedMemoryStorage::new());
                 for i in 0..1000 {
                     let msg = Arc::new(Message {
-                        topic: format!("test/retained/{}", i),
+                        topic: Arc::from(format!("test/retained/{}", i)),
                         payload: Bytes::from_static(b"data"),
                         qos: QoS::AtMostOnce,
                         retain: true,
                     });
-                    let _ =
-                        rt.block_on(storage.store_retained(format!("test/retained/{}", i), msg));
+                    let _ = rt.block_on(
+                        storage.store_retained(Arc::from(format!("test/retained/{}", i)), msg),
+                    );
                 }
                 storage
             },

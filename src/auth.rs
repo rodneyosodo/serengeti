@@ -3,6 +3,7 @@ use crate::utils::topic_matches;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +32,14 @@ pub struct Permission {
 
 #[derive(Debug, Clone)]
 pub struct AuthManager {
+    inner: Arc<AuthData>,
+}
+
+/// The immutable authentication database. `AuthManager` clones share this
+/// through an `Arc`, so accepting a new connection never copies the users or
+/// ACL rules.
+#[derive(Debug)]
+struct AuthData {
     enabled: bool,
     users: HashMap<String, User>,
     acls: Vec<AclRule>,
@@ -52,9 +61,11 @@ struct AclRule {
 impl AuthManager {
     pub fn new() -> Self {
         Self {
-            enabled: false,
-            users: HashMap::new(),
-            acls: Vec::new(),
+            inner: Arc::new(AuthData {
+                enabled: false,
+                users: HashMap::new(),
+                acls: Vec::new(),
+            }),
         }
     }
 
@@ -103,18 +114,20 @@ impl AuthManager {
         );
 
         Ok(Self {
-            enabled: true,
-            users,
-            acls,
+            inner: Arc::new(AuthData {
+                enabled: true,
+                users,
+                acls,
+            }),
         })
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.inner.enabled
     }
 
     pub fn authenticate(&self, username: Option<&str>, password: Option<&str>) -> bool {
-        if !self.enabled {
+        if !self.inner.enabled {
             return true;
         }
 
@@ -123,7 +136,7 @@ impl AuthManager {
             None => return false,
         };
 
-        let user = if let Some(u) = self.users.get(username) {
+        let user = if let Some(u) = self.inner.users.get(username) {
             u
         } else {
             debug!("Authentication failed: user '{}' not found", username);
@@ -148,11 +161,11 @@ impl AuthManager {
     }
 
     pub fn can_publish(&self, username: &str, topic: &str) -> bool {
-        if !self.enabled {
+        if !self.inner.enabled {
             return true;
         }
 
-        for rule in &self.acls {
+        for rule in &self.inner.acls {
             if rule.username == username
                 && rule.can_write
                 && topic_matches(topic, &rule.topic_pattern)
@@ -173,11 +186,11 @@ impl AuthManager {
     }
 
     pub fn can_subscribe(&self, username: &str, topic: &str) -> bool {
-        if !self.enabled {
+        if !self.inner.enabled {
             return true;
         }
 
-        for rule in &self.acls {
+        for rule in &self.inner.acls {
             if rule.username == username
                 && rule.can_read
                 && topic_matches(topic, &rule.topic_pattern)
@@ -296,5 +309,11 @@ mod tests {
         let auth = AuthManager::from_file("example-auth.json").unwrap();
         assert!(auth.can_publish("admin", "system/#"));
         assert!(auth.can_subscribe("admin", "system/#"));
+    }
+    #[test]
+    fn test_auth_manager_clone_shares_database() {
+        let auth = AuthManager::from_file("example-auth.json").unwrap();
+        let cloned = auth.clone();
+        assert!(Arc::ptr_eq(&auth.inner, &cloned.inner));
     }
 }

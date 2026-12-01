@@ -44,6 +44,10 @@ pub struct BrokerState {
 
     // Session state for QoS redelivery
     pub(crate) sessions: Arc<RwLock<StdHashMap<ClientId, SessionState>>>,
+
+    // Number of active subscriptions per client. Used to decide whether a
+    // connection can be parked and to restore persistent subscriptions.
+    subscription_counts: Arc<HashMap<ClientId, usize>>,
 }
 
 impl BrokerState {
@@ -57,6 +61,7 @@ impl BrokerState {
             clients: Arc::new(HashMap::new()),
             retained_storage: storage,
             sessions: Arc::new(RwLock::new(StdHashMap::new())),
+            subscription_counts: Arc::new(HashMap::new()),
         }
     }
 
@@ -74,26 +79,71 @@ impl BrokerState {
         guard.insert(client_id, sender);
     }
 
-    pub async fn unregister_client(&self, client_id: &ClientId) {
+    /// Remove a client only if it still owns the queue for this session.
+    /// A newer connection with the same client ID may already have replaced
+    /// it; in that case this (older) session must not unregister the newcomer.
+    pub async fn unregister_client(
+        &self,
+        client_id: &ClientId,
+        sender: &mpsc::Sender<Arc<Message>>,
+    ) {
         let guard = self.clients.pin();
-        guard.remove(client_id);
+        let _ = guard.remove_if(client_id, |_, current| current.same_channel(sender));
     }
 
-    pub async fn add_subscription(&self, topic: Topic, client_id: ClientId) {
+    pub async fn add_subscription(&self, topic: Topic, client_id: ClientId) -> bool {
         let mut subscriptions = self.subscriptions.write().await;
-        subscriptions.insert(&topic, client_id);
+        let added = subscriptions.insert(&topic, &client_id);
+        drop(subscriptions);
+        if added {
+            let counts = self.subscription_counts.pin();
+            let count = counts.get(&client_id).copied().unwrap_or(0) + 1;
+            counts.insert(client_id, count);
+        }
+        added
     }
 
-    pub async fn remove_subscription(&self, topic: &Topic, client_id: &ClientId) {
+    pub async fn remove_subscription(&self, topic: &Topic, client_id: &ClientId) -> bool {
         let mut subscriptions = self.subscriptions.write().await;
-        subscriptions.remove(topic, client_id);
+        let removed = subscriptions.remove(topic, client_id);
+        drop(subscriptions);
+        if removed {
+            let counts = self.subscription_counts.pin();
+            let count = counts.get(client_id).copied().unwrap_or(0);
+            if count <= 1 {
+                counts.remove(client_id);
+            } else {
+                counts.insert(client_id.clone(), count - 1);
+            }
+        }
+        removed
     }
 
-    pub async fn store_retained(&self, topic: Topic, message: Arc<Message>) {
+    pub fn subscription_count(&self, client_id: &str) -> usize {
+        self.subscription_counts
+            .pin()
+            .get(client_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Remove every subscription for a client. Called when a clean session
+    /// disconnects or is taken over by a new clean connection.
+    pub async fn remove_client_subscriptions(&self, client_id: &ClientId) {
+        if self.subscription_count(client_id) == 0 {
+            return;
+        }
+        let mut subscriptions = self.subscriptions.write().await;
+        subscriptions.remove_all(client_id);
+        drop(subscriptions);
+        self.subscription_counts.pin().remove(client_id);
+    }
+
+    pub async fn store_retained(&self, topic: Arc<str>, message: Arc<Message>) {
         let _ = self.retained_storage.store_retained(topic, message).await;
     }
 
-    pub async fn delete_retained(&self, topic: &Topic) {
+    pub async fn delete_retained(&self, topic: &str) {
         let _ = self.retained_storage.delete_retained(topic).await;
     }
 
@@ -104,10 +154,7 @@ impl BrokerState {
         }
     }
 
-    pub async fn get_client_sender(
-        &self,
-        client_id: &ClientId,
-    ) -> Option<mpsc::Sender<Arc<Message>>> {
+    pub async fn get_client_sender(&self, client_id: &str) -> Option<mpsc::Sender<Arc<Message>>> {
         let guard = self.clients.pin();
         guard.get(client_id).cloned()
     }
@@ -201,8 +248,12 @@ mod tests {
     async fn test_unregister_client() {
         let state = BrokerState::new();
         let (tx, _rx) = mpsc::channel(10);
-        state.register_client("test_client".to_string(), tx).await;
-        state.unregister_client(&"test_client".to_string()).await;
+        state
+            .register_client("test_client".to_string(), tx.clone())
+            .await;
+        state
+            .unregister_client(&"test_client".to_string(), &tx)
+            .await;
         let guard = state.clients.pin();
         assert!(guard.get(&"test_client".to_string()).is_none());
     }
@@ -242,14 +293,14 @@ mod tests {
         let state = BrokerState::new();
         let (tx, _rx) = mpsc::channel(10);
         state.register_client("test_client".to_string(), tx).await;
-        let sender = state.get_client_sender(&"test_client".to_string()).await;
+        let sender = state.get_client_sender("test_client").await;
         assert!(sender.is_some());
     }
 
     #[tokio::test]
     async fn test_get_client_sender_not_found() {
         let state = BrokerState::new();
-        let sender = state.get_client_sender(&"nonexistent".to_string()).await;
+        let sender = state.get_client_sender("nonexistent").await;
         assert!(sender.is_none());
     }
 
@@ -257,20 +308,18 @@ mod tests {
     async fn test_store_retained() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: true,
         });
-        state
-            .store_retained("test/topic".to_string(), message)
-            .await;
+        state.store_retained(Arc::from("test/topic"), message).await;
     }
 
     #[tokio::test]
     async fn test_delete_retained() {
         let state = BrokerState::new();
-        state.delete_retained(&"test/topic".to_string()).await;
+        state.delete_retained("test/topic").await;
     }
 
     #[tokio::test]
@@ -299,7 +348,7 @@ mod tests {
     async fn test_store_session_state_persistent() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
@@ -341,7 +390,7 @@ mod tests {
     async fn test_add_in_flight_message() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
@@ -359,7 +408,7 @@ mod tests {
     async fn test_remove_in_flight_message() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
@@ -382,5 +431,34 @@ mod tests {
         state
             .remove_in_flight_message(&"nonexistent".to_string(), 1)
             .await;
+    }
+    #[tokio::test]
+    async fn test_subscription_counts_and_remove_all() {
+        let state = BrokerState::new();
+        let client = "client1".to_string();
+        assert!(
+            state
+                .add_subscription("a/b".to_string(), client.clone())
+                .await
+        );
+        assert!(
+            state
+                .add_subscription("a/c".to_string(), client.clone())
+                .await
+        );
+        assert!(
+            !state
+                .add_subscription("a/b".to_string(), client.clone())
+                .await
+        );
+        assert_eq!(state.subscription_count("client1"), 2);
+
+        assert!(state.remove_subscription(&"a/b".to_string(), &client).await);
+        assert_eq!(state.subscription_count("client1"), 1);
+
+        state.remove_client_subscriptions(&client).await;
+        assert_eq!(state.subscription_count("client1"), 0);
+        let subscriptions = state.subscriptions.read().await;
+        assert!(subscriptions.find_matching("a/c").is_empty());
     }
 }
