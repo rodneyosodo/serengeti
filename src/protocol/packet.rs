@@ -1,4 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::sync::Arc;
 
 use crate::{error::MqttError, protocol::types::QoS};
 use tracing::debug;
@@ -26,7 +27,7 @@ pub enum Packet {
         return_code: u8,
     },
     Publish {
-        topic: String,
+        topic: Arc<str>,
         qos: QoS,
         retain: bool,
         payload: Bytes,
@@ -348,8 +349,15 @@ fn decode_bytes(buf: &mut BytesMut) -> Result<Bytes, MqttError> {
 }
 
 fn decode_string(buf: &mut BytesMut) -> Result<String, MqttError> {
-    let bytes = decode_bytes(buf)?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| MqttError::MalformedPacket)
+    let len = buf.get_u16() as usize;
+    if buf.len() < len {
+        return Err(MqttError::MalformedPacket);
+    }
+    let value = std::str::from_utf8(&buf[..len])
+        .map(str::to_owned)
+        .map_err(|_| MqttError::MalformedPacket)?;
+    buf.advance(len);
+    Ok(value)
 }
 
 /// Validate topic name per MQTT 3.1.1 spec
@@ -434,10 +442,17 @@ pub fn validate_client_id(client_id: &str) -> bool {
 }
 
 fn decode_connect(buf: &mut BytesMut, _remaining_length: usize) -> Result<Packet, MqttError> {
-    let protocol_name = decode_string(buf)?;
-    if protocol_name != "MQTT" && protocol_name != "MQIsdp" {
-        return Err(MqttError::InvalidProtocol(protocol_name));
+    let protocol_len = buf.get_u16() as usize;
+    if buf.len() < protocol_len {
+        return Err(MqttError::MalformedPacket);
     }
+    let protocol_name = &buf[..protocol_len];
+    if protocol_name != b"MQTT" && protocol_name != b"MQIsdp" {
+        return Err(MqttError::InvalidProtocol(
+            String::from_utf8_lossy(protocol_name).into_owned(),
+        ));
+    }
+    buf.advance(protocol_len);
 
     let _protocol_level = buf.get_u8();
 
@@ -523,7 +538,9 @@ fn decode_publish(
 
     let topic_bytes = decode_bytes(buf)?;
     validate_topic_name_bytes(&topic_bytes)?;
-    let topic = String::from_utf8(topic_bytes.to_vec()).map_err(|_| MqttError::MalformedPacket)?;
+    let topic: Arc<str> = std::str::from_utf8(&topic_bytes)
+        .map(Arc::from)
+        .map_err(|_| MqttError::MalformedPacket)?;
 
     let packet_id = if qos != QoS::AtMostOnce {
         Some(buf.get_u16())
@@ -742,7 +759,7 @@ mod tests {
     #[test]
     fn test_encode_publish_qos0() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::AtMostOnce,
             retain: false,
             payload: Bytes::from("payload"),
@@ -757,7 +774,7 @@ mod tests {
     #[test]
     fn test_encode_publish_qos1() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::AtLeastOnce,
             retain: false,
             payload: Bytes::from("payload"),
@@ -771,7 +788,7 @@ mod tests {
     #[test]
     fn test_encode_publish_qos2() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::ExactlyOnce,
             retain: false,
             payload: Bytes::from("payload"),
@@ -785,7 +802,7 @@ mod tests {
     #[test]
     fn test_encode_publish_retain() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::AtMostOnce,
             retain: true,
             payload: Bytes::from("payload"),

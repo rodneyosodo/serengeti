@@ -1,6 +1,7 @@
 use crate::error::MqttError;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub type ClientId = String;
 pub type Topic = String;
@@ -28,7 +29,7 @@ impl TryFrom<u8> for QoS {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
-    pub topic: String,
+    pub topic: Arc<str>,
     pub payload: Bytes,
     pub qos: QoS,
     pub retain: bool,
@@ -75,13 +76,13 @@ mod tests {
     #[test]
     fn test_message_creation() {
         let message = Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("payload"),
             qos: QoS::AtLeastOnce,
             retain: false,
         };
 
-        assert_eq!(message.topic, "test/topic");
+        assert_eq!(message.topic.as_ref(), "test/topic");
         assert_eq!(message.payload, bytes::Bytes::from("payload"));
         assert_eq!(message.qos, QoS::AtLeastOnce);
         assert!(!message.retain);
@@ -90,7 +91,7 @@ mod tests {
     #[test]
     fn test_message_clone() {
         let message = Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("payload"),
             qos: QoS::AtLeastOnce,
             retain: false,
