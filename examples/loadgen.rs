@@ -193,6 +193,18 @@ fn subscribe(stream: &mut TcpStream, topic: &str) -> std::io::Result<()> {
     }
 }
 
+/// Exit the process with a failure status instead of panicking, so callers
+/// (e.g. `benchmark/compare.sh`) can reject the measurement cleanly.
+fn exit_on_error<T>(result: std::io::Result<T>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("{context}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn rss_kib(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in status.lines() {
@@ -218,8 +230,11 @@ fn run_retained(args: &Args) {
     let addr = format!("{host}:{port}");
 
     let client_id = format!("retained-{}", std::process::id());
-    let mut stream = open_connection(&addr).expect("connect retained publisher");
-    handshake(&mut stream, &client_id).expect("retained publisher handshake");
+    let mut stream = exit_on_error(open_connection(&addr), "connect retained publisher");
+    exit_on_error(
+        handshake(&mut stream, &client_id),
+        "retained publisher handshake",
+    );
 
     let payload = vec![b'r'; payload_len];
     let began = Instant::now();
@@ -228,11 +243,11 @@ fn run_retained(args: &Args) {
         let topic = format!("{topic_prefix}/{i}");
         batch.extend_from_slice(&publish_packet(&topic, &payload, 0, 0, true));
         if batch.len() >= 64 * 1024 || i + 1 == count {
-            stream.write_all(&batch).expect("retained publish batch");
+            exit_on_error(stream.write_all(&batch), "retained publish batch");
             batch.clear();
         }
     }
-    stream.flush().ok();
+    exit_on_error(stream.flush(), "flush retained publisher");
     let publish_elapsed = began.elapsed();
 
     // Retained storage happens while the broker handles the PUBLISH packets.
@@ -247,6 +262,41 @@ fn run_retained(args: &Args) {
     );
 }
 
+/// Delete every retained message under the retained-test prefix by
+/// publishing an empty retained payload to each topic (MQTT 3.1.1: a
+/// zero-byte retained PUBLISH removes the retained message). The
+/// benchmark runs this before its retained baseline sample so a previous
+/// run's workload cannot pollute the delta.
+fn run_clear_retained(args: &Args) {
+    let host = args.string("host", "127.0.0.1");
+    let port: u16 = args.get("port", 5100);
+    let count: usize = args.get("count", 10_000);
+    let topic_prefix = args.string("topic-prefix", "bench/retained");
+    let settle_seconds: u64 = args.get("settle-seconds", 1);
+    let addr = format!("{host}:{port}");
+
+    let client_id = format!("clear-retained-{}", std::process::id());
+    let mut stream = exit_on_error(open_connection(&addr), "connect retained-clear publisher");
+    exit_on_error(
+        handshake(&mut stream, &client_id),
+        "retained-clear publisher handshake",
+    );
+
+    let mut batch: Vec<u8> = Vec::with_capacity(64 * 64);
+    for i in 0..count {
+        let topic = format!("{topic_prefix}/{i}");
+        batch.extend_from_slice(&publish_packet(&topic, &[], 0, 0, true));
+        if batch.len() >= 64 * 1024 || i + 1 == count {
+            exit_on_error(stream.write_all(&batch), "retained-clear publish batch");
+            batch.clear();
+        }
+    }
+    exit_on_error(stream.flush(), "flush retained-clear publisher");
+    // QoS 0 has no PUBACK; give the broker a moment to apply the deletes.
+    thread::sleep(Duration::from_secs(settle_seconds));
+    println!("RESULT cleared={count}");
+}
+
 fn run_raw_idle(args: &Args) {
     let host = args.string("host", "127.0.0.1");
     let port: u16 = args.get("port", 5100);
@@ -258,7 +308,10 @@ fn run_raw_idle(args: &Args) {
     let baseline = pid.and_then(rss_kib);
     let mut streams = Vec::with_capacity(count);
     for _ in 0..count {
-        streams.push(open_connection(&addr).expect("connect raw idle client"));
+        streams.push(exit_on_error(
+            open_connection(&addr),
+            "connect raw idle client",
+        ));
     }
     thread::sleep(Duration::from_secs(hold));
     let after = pid.and_then(rss_kib);
@@ -290,6 +343,7 @@ fn main() {
         "idle" => run_idle(&args),
         "raw-idle" => run_raw_idle(&args),
         "retained" => run_retained(&args),
+        "clear-retained" => run_clear_retained(&args),
         other => {
             eprintln!("unknown command: {other}");
             std::process::exit(2);
@@ -320,6 +374,7 @@ fn run_throughput(args: &Args) {
     let stop = Arc::new(AtomicBool::new(false));
     let delivered = Arc::new(AtomicU64::new(0));
     let subscribed = Arc::new(AtomicU64::new(0));
+    let startup_failed = Arc::new(AtomicBool::new(false));
 
     let payload = Arc::new(vec![b'x'; payload_len]);
     let mut handles = Vec::new();
@@ -332,21 +387,44 @@ fn run_throughput(args: &Args) {
         let stop = Arc::clone(&stop);
         let delivered = Arc::clone(&delivered);
         let subscribed = Arc::clone(&subscribed);
+        let startup_failed = Arc::clone(&startup_failed);
         handles.push(thread::spawn(move || {
             let client_id = format!("sub-{}-{i}", std::process::id());
-            let mut stream = open_connection(&addr).expect("connect subscriber");
-            handshake(&mut stream, &client_id).expect("subscriber handshake");
-            subscribe(&mut stream, &topic).expect("subscribe");
-            subscribed.fetch_add(1, Ordering::Relaxed);
+            let stream = match (|| {
+                let mut stream = open_connection(&addr)?;
+                handshake(&mut stream, &client_id)?;
+                subscribe(&mut stream, &topic)?;
+                Ok::<TcpStream, std::io::Error>(stream)
+            })() {
+                Ok(stream) => stream,
+                Err(e) => {
+                    // Report the failure and arrive at both barriers so no
+                    // thread (or the coordinator) waits forever.
+                    eprintln!("subscriber {i} startup failed: {e}");
+                    startup_failed.store(true, Ordering::SeqCst);
+                    subscribed.fetch_add(1, Ordering::SeqCst);
+                    ready.wait();
+                    start.wait();
+                    return (Duration::ZERO, 0usize);
+                }
+            };
+            subscribed.fetch_add(1, Ordering::SeqCst);
             ready.wait();
             start.wait();
+            if startup_failed.load(Ordering::SeqCst) {
+                return (Duration::ZERO, 0usize);
+            }
 
             let mut reader = BufReader::with_capacity(1 << 16, stream);
             let mut scratch = [0u8; 4096];
             while !stop.load(Ordering::Relaxed) {
                 match read_header(&mut reader) {
                     Ok((3, len)) => {
-                        discard_body(&mut reader, len, &mut scratch).ok();
+                        // Only count complete deliveries: a broker that
+                        // closes mid-body must not inflate the rate.
+                        if discard_body(&mut reader, len, &mut scratch).is_err() {
+                            break;
+                        }
                         delivered.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok((_, len)) => {
@@ -371,10 +449,24 @@ fn run_throughput(args: &Args) {
         let topic = topic.clone();
         let payload = Arc::clone(&payload);
         let start = Arc::clone(&start);
+        let startup_failed = Arc::clone(&startup_failed);
         handles.push(thread::spawn(move || {
             let client_id = format!("pub-{}-{i}", std::process::id());
-            let mut stream = open_connection(&addr).expect("connect publisher");
-            handshake(&mut stream, &client_id).expect("publisher handshake");
+            let mut stream = match (|| {
+                let mut stream = open_connection(&addr)?;
+                handshake(&mut stream, &client_id)?;
+                Ok::<TcpStream, std::io::Error>(stream)
+            })() {
+                Ok(stream) => stream,
+                Err(e) => {
+                    eprintln!("publisher {i} startup failed: {e}");
+                    startup_failed.store(true, Ordering::SeqCst);
+                    // Arrive at the start barrier so the coordinator and
+                    // the other workers are released, then bail out.
+                    start.wait();
+                    return (Duration::ZERO, 0usize);
+                }
+            };
 
             // Pre-build one message and repeat it; a real client would rebuild
             // the payload per message, which only makes the generator slower.
@@ -387,6 +479,9 @@ fn run_throughput(args: &Args) {
             let remainder = per_publisher % 64;
 
             start.wait();
+            if startup_failed.load(Ordering::SeqCst) {
+                return (Duration::ZERO, 0usize);
+            }
             let began = Instant::now();
             for _ in 0..full_batches {
                 stream.write_all(&batch).expect("publish batch");
@@ -400,6 +495,10 @@ fn run_throughput(args: &Args) {
     }
 
     start.wait();
+    if startup_failed.load(Ordering::SeqCst) {
+        eprintln!("loadgen startup failed; aborting throughput run");
+        std::process::exit(1);
+    }
     let began = Instant::now();
 
     let mut publish_elapsed = Duration::ZERO;
@@ -505,12 +604,22 @@ fn run_idle(args: &Args) {
     let mut streams = Vec::with_capacity(count);
     for i in 0..count {
         let client_id = format!("idle-{}-{i}", std::process::id());
-        let mut stream = open_connection(&addr).expect("connect idle client");
-        handshake(&mut stream, &client_id).expect("idle handshake");
+        let mut stream = exit_on_error(open_connection(&addr), "connect idle client");
+        exit_on_error(handshake(&mut stream, &client_id), "idle handshake");
         if let Some(topic) = &subscribe_topic {
-            subscribe(&mut stream, topic).expect("idle subscribe");
+            exit_on_error(subscribe(&mut stream, topic), "idle subscribe");
         }
         streams.push(stream);
+    }
+
+    // Signal that every requested client is connected, so an external
+    // sampler (benchmark/compare.sh) can take its RSS sample while the
+    // full population is held open, however long setup took.
+    if let Some(ready_file) = args.values.get("ready-file") {
+        exit_on_error(
+            std::fs::write(ready_file, "ready\n"),
+            "write idle ready file",
+        );
     }
 
     // Let the broker settle before sampling.
