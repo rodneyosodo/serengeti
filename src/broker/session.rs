@@ -500,7 +500,6 @@ impl Session {
                     // read is accepted above instead of being rejected by
                     // a cap counted before decoding it.
                     if read_since_last_decode {
-                        read_since_last_decode = false;
                         self.incomplete_packet_attempts += 1;
                         if self.incomplete_packet_attempts > self.max_packet_errors {
                             error!(
