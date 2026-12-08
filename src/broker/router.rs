@@ -1,25 +1,23 @@
 use crate::broker::state::BrokerState;
-use crate::protocol::types::{Message, Topic};
+use crate::protocol::types::Message;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{trace, warn};
 
 pub struct Router {
-    state: BrokerState,
     message_send_timeout: u64,
 }
 
 impl Router {
-    pub fn new(state: BrokerState, message_send_timeout: u64) -> Self {
+    pub fn new(message_send_timeout: u64) -> Self {
         Self {
-            state,
             message_send_timeout,
         }
     }
 
-    pub async fn route_message(&self, topic: &Topic, message: Arc<Message>) {
+    pub async fn route_message(&self, state: &BrokerState, topic: &str, message: Arc<Message>) {
         let subscribers = {
-            let subscriptions = self.state.subscriptions.read().await;
+            let subscriptions = state.subscriptions.read().await;
             subscriptions.find_matching(topic)
         };
 
@@ -34,15 +32,15 @@ impl Router {
         }
 
         for client_id in subscribers {
-            let sender = match self.state.get_client_sender(&client_id).await {
-                Some(s) => s,
+            let sender = match state.get_client_sender(&client_id).await {
+                Some(sender) => sender,
                 None => continue,
             };
             match message.qos {
                 crate::protocol::types::QoS::AtMostOnce => {
                     if sender.try_send(Arc::clone(&message)).is_err() {
                         trace!(
-                            "Channel full for client '{}', QoS 0 message dropped",
+                            "Queue full for client '{}', QoS 0 message dropped",
                             client_id
                         );
                     }
@@ -52,11 +50,10 @@ impl Router {
                     match sender.try_send(Arc::clone(&message)) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            // Channel full, wait with timeout for QoS 1/2
-                            match tokio::time::timeout(
+                            match Box::pin(tokio::time::timeout(
                                 Duration::from_secs(self.message_send_timeout),
                                 sender.send(Arc::clone(&message)),
-                            )
+                            ))
                             .await
                             {
                                 Ok(Ok(())) => {}
@@ -94,49 +91,48 @@ mod tests {
 
     #[tokio::test]
     async fn test_router_new() {
-        let state = BrokerState::new();
-        let _router = Router::new(state, 5);
+        let _router = Router::new(5);
     }
 
     #[tokio::test]
     async fn test_router_message_qos0_no_subscribers() {
         let state = BrokerState::new();
-        let router = Router::new(state, 5);
+        let router = Router::new(5);
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: false,
         });
         let topic = message.topic.clone();
-        router.route_message(&topic, message).await;
+        router.route_message(&state, &topic, message).await;
     }
 
     #[tokio::test]
     async fn test_router_message_qos1_no_subscribers() {
         let state = BrokerState::new();
-        let router = Router::new(state, 5);
+        let router = Router::new(5);
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
         });
         let topic = message.topic.clone();
-        router.route_message(&topic, message).await;
+        router.route_message(&state, &topic, message).await;
     }
 
     #[tokio::test]
     async fn test_router_message_qos2_no_subscribers() {
         let state = BrokerState::new();
-        let router = Router::new(state, 5);
+        let router = Router::new(5);
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::ExactlyOnce,
             retain: false,
         });
         let topic = message.topic.clone();
-        router.route_message(&topic, message).await;
+        router.route_message(&state, &topic, message).await;
     }
 }

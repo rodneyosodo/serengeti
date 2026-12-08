@@ -50,7 +50,39 @@ Runs performance tests on a single MQTT broker.
 
 - `BROKER_HOST`: Target host (default: `localhost`)
 
-### 3. `benchmark_all_brokers.sh`
+### 3. `compare.sh`
+
+Dependency-free comparison of throughput, connection rate, idle-connection memory and retained-message memory across any set of running brokers. It uses `examples/loadgen.rs`, a small raw MQTT 3.1.1 load generator that is built with:
+
+```bash
+cargo build --release --example loadgen
+```
+
+**Features:**
+
+- Measures delivered messages/second for `1 publisher -> 10 subscribers` and `4 publishers -> 10 subscribers` (median of 3 runs)
+- Measures connection rate with 2,000 fresh connections
+- Samples broker RSS after 1,000 idle connections and reports KiB/connection
+- Samples the RSS delta caused by 20,000 retained messages, which isolates retained-storage cost from process/container baseline
+- Works with native processes (`name:port`) and Docker containers (`name:port:container`); container RSS is read from the broker process, not from `docker stats`
+
+**Usage:**
+
+```bash
+# Native processes
+./benchmark/compare.sh serengeti:5100 mosquitto:5104
+
+# Docker containers
+./benchmark/compare.sh \
+  bench-serengeti:5100:bench-serengeti \
+  bench-nanomq:5101:bench-nanomq \
+  bench-mosquitto:5104:bench-mosquitto \
+  bench-rumqttd:5107:bench-rumqttd
+```
+
+Tunables: `MESSAGES`, `RUNS`, `CONNECTIONS`, `RETAINED_MESSAGES`, `SUBSCRIBE`, `LOADGEN`, `RESULTS_DIR`. Raw output is written to `/tmp/mqtt_compare_results/raw.txt`.
+
+### 4. `benchmark_all_brokers.sh`
 
 Runs load tests on all brokers in `compose.yaml` and generates a comparison table.
 
@@ -84,6 +116,7 @@ The `compose.yaml` defines the following MQTT brokers:
 | Rumqttd   | 1883           | 5107      |
 | VerneMQ   | 1883           | 5113      |
 | HiveMQ    | 1883           | 5118      |
+| FluxMQ    | 1883           | 5119      |
 
 ## Requirements
 

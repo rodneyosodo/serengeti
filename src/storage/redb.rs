@@ -23,7 +23,7 @@ struct StoredMessage {
 impl From<&Message> for StoredMessage {
     fn from(msg: &Message) -> Self {
         Self {
-            topic: msg.topic.clone(),
+            topic: msg.topic.to_string(),
             payload: msg.payload.to_vec(),
             qos: msg.qos as u8,
             retain: msg.retain,
@@ -35,7 +35,7 @@ impl From<StoredMessage> for Arc<Message> {
     fn from(stored: StoredMessage) -> Self {
         use bytes::Bytes;
         Arc::new(Message {
-            topic: stored.topic,
+            topic: stored.topic.into(),
             payload: Bytes::from(stored.payload),
             qos: match stored.qos {
                 0 => QoS::AtMostOnce,
@@ -65,7 +65,11 @@ impl RedbStorage {
 
 #[async_trait]
 impl RetainedStorage for RedbStorage {
-    async fn store_retained(&self, topic: String, message: Arc<Message>) -> Result<(), MqttError> {
+    async fn store_retained(
+        &self,
+        topic: Arc<str>,
+        message: Arc<Message>,
+    ) -> Result<(), MqttError> {
         let stored: StoredMessage = (message.as_ref()).into();
         let serialized = bincode::serde::encode_to_vec(&stored, bincode::config::standard())
             .map_err(|e| MqttError::ConfigError(format!("Failed to serialize message: {}", e)))?;
@@ -83,7 +87,7 @@ impl RetainedStorage for RedbStorage {
                     .map_err(|e| MqttError::ConfigError(format!("Failed to open table: {}", e)))?;
 
                 table
-                    .insert(topic.as_str(), serialized)
+                    .insert(topic.as_ref(), serialized)
                     .map_err(|e| MqttError::ConfigError(format!("Failed to insert: {}", e)))?;
             }
 
@@ -165,7 +169,10 @@ impl RetainedStorage for RedbStorage {
         .map_err(|e| MqttError::Io(std::io::Error::other(e)))?
     }
 
-    async fn get_matching(&self, pattern: &str) -> Result<Vec<(String, Arc<Message>)>, MqttError> {
+    async fn get_matching(
+        &self,
+        pattern: &str,
+    ) -> Result<Vec<(Arc<str>, Arc<Message>)>, MqttError> {
         let pattern = pattern.to_string();
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
@@ -199,7 +206,7 @@ impl RetainedStorage for RedbStorage {
                             MqttError::ConfigError(format!("Failed to deserialize message: {}", e))
                         })?;
                     let message: Arc<Message> = stored.into();
-                    messages.push((topic, message));
+                    messages.push((Arc::from(topic), message));
                 }
             }
 
@@ -276,14 +283,14 @@ mod tests {
         let storage = RedbStorage::new(db_path).unwrap();
 
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: Bytes::from_static(b"test data"),
             qos: crate::protocol::types::QoS::AtLeastOnce,
             retain: true,
         });
 
         storage
-            .store_retained("test/topic".to_string(), Arc::clone(&message))
+            .store_retained(Arc::from("test/topic"), Arc::clone(&message))
             .await
             .unwrap();
 
@@ -304,9 +311,9 @@ mod tests {
 
         storage
             .store_retained(
-                "sensors/temp".to_string(),
+                Arc::from("sensors/temp"),
                 Arc::new(Message {
-                    topic: "sensors/temp".to_string(),
+                    topic: Arc::from("sensors/temp"),
                     payload: Bytes::from_static(b"25"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
@@ -317,9 +324,9 @@ mod tests {
 
         storage
             .store_retained(
-                "sensors/humidity".to_string(),
+                Arc::from("sensors/humidity"),
                 Arc::new(Message {
-                    topic: "sensors/humidity".to_string(),
+                    topic: Arc::from("sensors/humidity"),
                     payload: Bytes::from_static(b"60"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
@@ -343,9 +350,9 @@ mod tests {
 
             storage
                 .store_retained(
-                    "test/persist".to_string(),
+                    Arc::from("test/persist"),
                     Arc::new(Message {
-                        topic: "test/persist".to_string(),
+                        topic: Arc::from("test/persist"),
                         payload: Bytes::from_static(b"persistent data"),
                         qos: crate::protocol::types::QoS::AtLeastOnce,
                         retain: true,
@@ -361,7 +368,7 @@ mod tests {
         assert!(result.is_some());
 
         let message = result.unwrap();
-        assert_eq!(message.topic, "test/persist");
+        assert_eq!(message.topic.as_ref(), "test/persist");
         assert_eq!(message.payload, Bytes::from_static(b"persistent data"));
     }
 
@@ -375,9 +382,9 @@ mod tests {
 
         storage
             .store_retained(
-                "test/topic".to_string(),
+                Arc::from("test/topic"),
                 Arc::new(Message {
-                    topic: "test/topic".to_string(),
+                    topic: Arc::from("test/topic"),
                     payload: Bytes::from_static(b"test"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
@@ -405,9 +412,9 @@ mod tests {
 
         storage
             .store_retained(
-                "test/topic".to_string(),
+                Arc::from("test/topic"),
                 Arc::new(Message {
-                    topic: "test/topic".to_string(),
+                    topic: Arc::from("test/topic"),
                     payload: Bytes::from_static(b"test"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
@@ -418,9 +425,9 @@ mod tests {
 
         storage
             .store_retained(
-                "test/topic2".to_string(),
+                Arc::from("test/topic2"),
                 Arc::new(Message {
-                    topic: "test/topic2".to_string(),
+                    topic: Arc::from("test/topic2"),
                     payload: Bytes::from_static(b"test2"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,

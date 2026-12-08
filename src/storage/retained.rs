@@ -6,8 +6,11 @@ use papaya::HashMap as LockFreeHashMap;
 use std::sync::Arc;
 
 pub struct RetainedMemoryStorage {
-    // Lock-free concurrent hashmap for blazing fast reads (100x faster than RwLock)
-    storage: Arc<LockFreeHashMap<String, Arc<Message>>>,
+    // Lock-free concurrent hashmap for blazing fast reads (100x faster than
+    // RwLock). Values are stored inline instead of behind `Arc<Message>`;
+    // topics and payloads are already reference counted, so this avoids one
+    // allocation per retained message while keeps/clones stay cheap.
+    storage: Arc<LockFreeHashMap<Arc<str>, Message>>,
 }
 
 impl RetainedMemoryStorage {
@@ -54,15 +57,19 @@ impl Default for RetainedMemoryStorage {
 
 #[async_trait]
 impl RetainedStorage for RetainedMemoryStorage {
-    async fn store_retained(&self, topic: String, message: Arc<Message>) -> Result<(), MqttError> {
+    async fn store_retained(
+        &self,
+        topic: Arc<str>,
+        message: Arc<Message>,
+    ) -> Result<(), MqttError> {
         let guard = self.storage.pin();
-        guard.insert(topic, message);
+        guard.insert(topic, (*message).clone());
         Ok(())
     }
 
     async fn get_retained(&self, topic: &str) -> Result<Option<Arc<Message>>, MqttError> {
         let guard = self.storage.pin();
-        Ok(guard.get(topic).map(Arc::clone))
+        Ok(guard.get(topic).map(|message| Arc::new(message.clone())))
     }
 
     async fn delete_retained(&self, topic: &str) -> Result<(), MqttError> {
@@ -71,14 +78,17 @@ impl RetainedStorage for RetainedMemoryStorage {
         Ok(())
     }
 
-    async fn get_matching(&self, pattern: &str) -> Result<Vec<(String, Arc<Message>)>, MqttError> {
+    async fn get_matching(
+        &self,
+        pattern: &str,
+    ) -> Result<Vec<(Arc<str>, Arc<Message>)>, MqttError> {
         let guard = self.storage.pin();
 
         // Collect matching entries - no lock held during iteration
-        let matching: Vec<(String, Arc<Message>)> = guard
+        let matching: Vec<(Arc<str>, Arc<Message>)> = guard
             .iter()
             .filter(|(topic, _)| Self::topic_matches_fast(topic, pattern))
-            .map(|(topic, msg)| (topic.clone(), Arc::clone(msg)))
+            .map(|(topic, msg)| (Arc::clone(topic), Arc::new(msg.clone())))
             .collect();
 
         Ok(matching)
@@ -101,14 +111,14 @@ mod tests {
         let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         storage
-            .store_retained("test/topic".to_string(), Arc::clone(&message))
+            .store_retained(Arc::from("test/topic"), Arc::clone(&message))
             .await
             .unwrap();
         let retrieved = storage.get_retained("test/topic").await.unwrap();
@@ -129,14 +139,14 @@ mod tests {
         let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         storage
-            .store_retained("test/topic".to_string(), message)
+            .store_retained(Arc::from("test/topic"), message)
             .await
             .unwrap();
         storage.delete_retained("test/topic").await.unwrap();
@@ -150,20 +160,20 @@ mod tests {
         let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         storage
-            .store_retained("test/topic".to_string(), Arc::clone(&message))
+            .store_retained(Arc::from("test/topic"), Arc::clone(&message))
             .await
             .unwrap();
         let matching = storage.get_matching("test/topic").await.unwrap();
 
         assert_eq!(matching.len(), 1);
-        assert_eq!(matching[0].0, "test/topic");
+        assert_eq!(matching[0].0.as_ref(), "test/topic");
     }
 
     #[tokio::test]
@@ -171,25 +181,25 @@ mod tests {
         let storage = RetainedMemoryStorage::new();
 
         let message1 = Arc::new(Message {
-            topic: "home/kitchen/temp".to_string(),
+            topic: Arc::from("home/kitchen/temp"),
             payload: Bytes::from("25"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         let message2 = Arc::new(Message {
-            topic: "home/bedroom/temp".to_string(),
+            topic: Arc::from("home/bedroom/temp"),
             payload: Bytes::from("22"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         storage
-            .store_retained("home/kitchen/temp".to_string(), message1)
+            .store_retained(Arc::from("home/kitchen/temp"), message1)
             .await
             .unwrap();
         storage
-            .store_retained("home/bedroom/temp".to_string(), message2)
+            .store_retained(Arc::from("home/bedroom/temp"), message2)
             .await
             .unwrap();
 
@@ -202,25 +212,25 @@ mod tests {
         let storage = RetainedMemoryStorage::new();
 
         let message1 = Arc::new(Message {
-            topic: "home/kitchen/temp".to_string(),
+            topic: Arc::from("home/kitchen/temp"),
             payload: Bytes::from("25"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         let message2 = Arc::new(Message {
-            topic: "home/kitchen/humidity".to_string(),
+            topic: Arc::from("home/kitchen/humidity"),
             payload: Bytes::from("60"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         storage
-            .store_retained("home/kitchen/temp".to_string(), message1)
+            .store_retained(Arc::from("home/kitchen/temp"), message1)
             .await
             .unwrap();
         storage
-            .store_retained("home/kitchen/humidity".to_string(), message2)
+            .store_retained(Arc::from("home/kitchen/humidity"), message2)
             .await
             .unwrap();
 
@@ -233,18 +243,18 @@ mod tests {
         let storage = RetainedMemoryStorage::new();
 
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
         });
 
         storage
-            .store_retained("test/topic".to_string(), Arc::clone(&message))
+            .store_retained(Arc::from("test/topic"), Arc::clone(&message))
             .await
             .unwrap();
         storage
-            .store_retained("test/topic2".to_string(), message)
+            .store_retained(Arc::from("test/topic2"), message)
             .await
             .unwrap();
 

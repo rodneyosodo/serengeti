@@ -3,7 +3,8 @@ use crate::protocol::types::{ClientId, Message, QoS, Topic};
 use crate::storage::RetainedStorage;
 use papaya::HashMap;
 use std::collections::HashMap as StdHashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{RwLock, mpsc};
 use tracing::debug;
 
@@ -44,6 +45,18 @@ pub struct BrokerState {
 
     // Session state for QoS redelivery
     pub(crate) sessions: Arc<RwLock<StdHashMap<ClientId, SessionState>>>,
+
+    // Number of active subscriptions per client. Used to decide whether a
+    // connection can be parked and to restore persistent subscriptions.
+    subscription_counts: Arc<HashMap<ClientId, usize>>,
+
+    // Generation of the connection that currently owns each client ID.
+    // Every CONNECT claims a fresh generation; a parked session may only
+    // resume/register/clean up while its generation is still current, so a
+    // stale parked entry cannot evict or clean up a newer connection that
+    // took over the same client ID.
+    client_generations: Arc<Mutex<StdHashMap<ClientId, u64>>>,
+    next_client_generation: Arc<AtomicU64>,
 }
 
 impl BrokerState {
@@ -57,6 +70,9 @@ impl BrokerState {
             clients: Arc::new(HashMap::new()),
             retained_storage: storage,
             sessions: Arc::new(RwLock::new(StdHashMap::new())),
+            subscription_counts: Arc::new(HashMap::new()),
+            client_generations: Arc::new(Mutex::new(StdHashMap::new())),
+            next_client_generation: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -74,26 +90,229 @@ impl BrokerState {
         guard.insert(client_id, sender);
     }
 
-    pub async fn unregister_client(&self, client_id: &ClientId) {
+    /// Remove a client only if it still owns the queue for this session.
+    /// A newer connection with the same client ID may already have replaced
+    /// it; in that case this (older) session must not unregister the newcomer.
+    /// Returns `true` only when this session's own sender was removed, i.e.
+    /// the session still owned the client ID.
+    pub async fn unregister_client(
+        &self,
+        client_id: &ClientId,
+        sender: &mpsc::Sender<Arc<Message>>,
+    ) -> bool {
         let guard = self.clients.pin();
-        guard.remove(client_id);
+        guard
+            .remove_if(client_id, |_, current| current.same_channel(sender))
+            .is_ok_and(|removed| removed.is_some())
     }
 
-    pub async fn add_subscription(&self, topic: Topic, client_id: ClientId) {
+    /// Lock ordering for ownership-sensitive operations (deadlock-free by
+    /// construction): `subscriptions` -> `sessions` -> `client_generations`
+    /// mutex -> `clients` map. Generation-conditional mutations hold the
+    /// subscriptions write lock across the ownership check and the state
+    /// mutation, and claiming a generation holds the subscriptions read
+    /// lock, so a claim cannot interleave between another operation's
+    /// check and its mutation.
+    fn lock_generations(&self) -> std::sync::MutexGuard<'_, StdHashMap<ClientId, u64>> {
+        match self.client_generations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Claim the next generation for `client_id`, making it the generation
+    /// of the current owner. Any parked entry carrying an older generation
+    /// for this ID is stale from this point on.
+    pub async fn claim_client_generation(&self, client_id: &ClientId) -> u64 {
+        // Read lock excludes conditional writers (remove/store-if-current),
+        // which hold the write lock across check+mutation.
+        let _subscriptions = self.subscriptions.read().await;
+        let generation = self.next_client_generation.fetch_add(1, Ordering::SeqCst);
+        let mut generations = self.lock_generations();
+        generations.insert(client_id.clone(), generation);
+        generation
+    }
+
+    /// Release the generation entry for `client_id`, but only if it still
+    /// holds `generation`. Called on terminal paths (disconnect cleanup,
+    /// parked expiry) so the map stays bounded by live client IDs, while a
+    /// stale cleanup cannot reclaim a newer connection's entry.
+    pub fn release_client_generation(&self, client_id: &ClientId, generation: u64) {
+        let mut generations = self.lock_generations();
+        if generations.get(client_id).copied() == Some(generation) {
+            generations.remove(client_id);
+        }
+    }
+
+    /// Register `sender` only if `generation` is still the current owner
+    /// generation for `client_id`. The check and the sender replacement
+    /// happen under the same lock acquisition that claims use, so a stale
+    /// resume cannot evict a newer connection's sender. Returns whether
+    /// the sender was registered.
+    pub async fn register_client_with_generation(
+        &self,
+        client_id: ClientId,
+        sender: mpsc::Sender<Arc<Message>>,
+        generation: u64,
+    ) -> bool {
+        // Hold the generations lock across check + insert: claims take the
+        // same lock, so no claim can slip between the two.
+        let generations = self.lock_generations();
+        if generation == 0 || generations.get(&client_id).copied() != Some(generation) {
+            return false;
+        }
+        let guard = self.clients.pin();
+        if guard.get(&client_id).is_some() {
+            debug!(
+                "Client ID collision detected for '{}', disconnecting old session",
+                client_id
+            );
+        }
+        guard.insert(client_id, sender);
+        drop(guard);
+        drop(generations);
+        true
+    }
+
+    /// Whether `generation` is still the current owner generation for
+    /// `client_id`. Generation 0 is never current.
+    pub fn client_generation_is_current(&self, client_id: &str, generation: u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        self.lock_generations().get(client_id).copied() == Some(generation)
+    }
+
+    pub async fn add_subscription(&self, topic: Topic, client_id: ClientId) -> bool {
+        // Hold the subscriptions write lock across the trie update and the
+        // count update so the two cannot diverge under a concurrent
+        // same-client-ID takeover interleaving.
         let mut subscriptions = self.subscriptions.write().await;
-        subscriptions.insert(&topic, client_id);
+        let added = subscriptions.insert(&topic, &client_id);
+        if added {
+            let counts = self.subscription_counts.pin();
+            let count = counts.get(&client_id).copied().unwrap_or(0) + 1;
+            counts.insert(client_id, count);
+        }
+        drop(subscriptions);
+        added
     }
 
-    pub async fn remove_subscription(&self, topic: &Topic, client_id: &ClientId) {
+    pub async fn remove_subscription(&self, topic: &Topic, client_id: &ClientId) -> bool {
         let mut subscriptions = self.subscriptions.write().await;
-        subscriptions.remove(topic, client_id);
+        let removed = subscriptions.remove(topic, client_id);
+        if removed {
+            let counts = self.subscription_counts.pin();
+            let count = counts.get(client_id).copied().unwrap_or(0);
+            if count <= 1 {
+                counts.remove(client_id);
+            } else {
+                counts.insert(client_id.clone(), count - 1);
+            }
+        }
+        drop(subscriptions);
+        removed
     }
 
-    pub async fn store_retained(&self, topic: Topic, message: Arc<Message>) {
+    pub fn subscription_count(&self, client_id: &str) -> usize {
+        self.subscription_counts
+            .pin()
+            .get(client_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Remove every subscription for a client. Called when a clean session
+    /// disconnects or is taken over by a new clean connection.
+    pub async fn remove_client_subscriptions(&self, client_id: &ClientId) {
+        // Check the count, remove trie entries and clear the count while
+        // holding the write lock, so a concurrent add cannot slip in between
+        // the trie clear and the count removal and be stranded in the trie.
+        let mut subscriptions = self.subscriptions.write().await;
+        if self.subscription_count(client_id) == 0 {
+            return;
+        }
+        subscriptions.remove_all(client_id);
+        self.subscription_counts.pin().remove(client_id);
+        drop(subscriptions);
+    }
+
+    /// Like `add_subscription`, but only when `generation` is still the
+    /// current owner of `client_id`. The ownership check and the trie/count
+    /// update happen under the subscriptions write lock, which claims
+    /// exclude themselves from via the read lock.
+    pub async fn add_subscription_if_current(
+        &self,
+        topic: Topic,
+        client_id: ClientId,
+        generation: u64,
+    ) -> bool {
+        let mut subscriptions = self.subscriptions.write().await;
+        if !self.client_generation_is_current(&client_id, generation) {
+            return false;
+        }
+        let added = subscriptions.insert(&topic, &client_id);
+        if added {
+            let counts = self.subscription_counts.pin();
+            let count = counts.get(&client_id).copied().unwrap_or(0) + 1;
+            counts.insert(client_id, count);
+        }
+        drop(subscriptions);
+        added
+    }
+
+    /// Like `remove_subscription`, but only when `generation` is still the
+    /// current owner of `client_id` (see `add_subscription_if_current`).
+    pub async fn remove_subscription_if_current(
+        &self,
+        topic: &Topic,
+        client_id: &ClientId,
+        generation: u64,
+    ) -> bool {
+        let mut subscriptions = self.subscriptions.write().await;
+        if !self.client_generation_is_current(client_id, generation) {
+            return false;
+        }
+        let removed = subscriptions.remove(topic, client_id);
+        if removed {
+            let counts = self.subscription_counts.pin();
+            let count = counts.get(client_id).copied().unwrap_or(0);
+            if count <= 1 {
+                counts.remove(client_id);
+            } else {
+                counts.insert(client_id.clone(), count - 1);
+            }
+        }
+        drop(subscriptions);
+        removed
+    }
+
+    /// Remove every subscription for `client_id`, but only when
+    /// `generation` is still the current owner. The ownership check and the
+    /// removal are atomic with respect to claims (which hold the
+    /// subscriptions read lock), so a cleanup that validated ownership
+    /// before a takeover cannot delete the newer connection's
+    /// subscriptions. Returns whether the removal was performed.
+    pub async fn remove_client_subscriptions_if_current(
+        &self,
+        client_id: &ClientId,
+        generation: u64,
+    ) -> bool {
+        let mut subscriptions = self.subscriptions.write().await;
+        if !self.client_generation_is_current(client_id, generation) {
+            return false;
+        }
+        subscriptions.remove_all(client_id);
+        self.subscription_counts.pin().remove(client_id);
+        drop(subscriptions);
+        true
+    }
+
+    pub async fn store_retained(&self, topic: Arc<str>, message: Arc<Message>) {
         let _ = self.retained_storage.store_retained(topic, message).await;
     }
 
-    pub async fn delete_retained(&self, topic: &Topic) {
+    pub async fn delete_retained(&self, topic: &str) {
         let _ = self.retained_storage.delete_retained(topic).await;
     }
 
@@ -104,10 +323,7 @@ impl BrokerState {
         }
     }
 
-    pub async fn get_client_sender(
-        &self,
-        client_id: &ClientId,
-    ) -> Option<mpsc::Sender<Arc<Message>>> {
+    pub async fn get_client_sender(&self, client_id: &str) -> Option<mpsc::Sender<Arc<Message>>> {
         let guard = self.clients.pin();
         guard.get(client_id).cloned()
     }
@@ -124,6 +340,35 @@ impl BrokerState {
         } else {
             sessions.insert(client_id, session_state);
         }
+    }
+
+    /// Like `store_session_state`, but the generation check and the
+    /// session-map replacement are atomic with respect to claims: the
+    /// subscriptions write lock held across both excludes claims (read
+    /// lock), so a newer connection cannot record in-flight state that
+    /// this stale snapshot then overwrites. `None` generation means
+    /// unconditional (legacy/manual sessions). Returns whether stored.
+    pub async fn store_session_state_if_current(
+        &self,
+        client_id: ClientId,
+        generation: Option<u64>,
+        session_state: SessionState,
+    ) -> bool {
+        let Some(generation) = generation else {
+            self.store_session_state(client_id, session_state).await;
+            return true;
+        };
+        let _subscriptions = self.subscriptions.write().await;
+        let mut sessions = self.sessions.write().await;
+        if !self.client_generation_is_current(&client_id, generation) {
+            return false;
+        }
+        if session_state.clean_session {
+            sessions.remove(&client_id);
+        } else {
+            sessions.insert(client_id, session_state);
+        }
+        true
     }
 
     pub async fn add_in_flight_message(
@@ -201,8 +446,12 @@ mod tests {
     async fn test_unregister_client() {
         let state = BrokerState::new();
         let (tx, _rx) = mpsc::channel(10);
-        state.register_client("test_client".to_string(), tx).await;
-        state.unregister_client(&"test_client".to_string()).await;
+        state
+            .register_client("test_client".to_string(), tx.clone())
+            .await;
+        state
+            .unregister_client(&"test_client".to_string(), &tx)
+            .await;
         let guard = state.clients.pin();
         assert!(guard.get(&"test_client".to_string()).is_none());
     }
@@ -242,14 +491,14 @@ mod tests {
         let state = BrokerState::new();
         let (tx, _rx) = mpsc::channel(10);
         state.register_client("test_client".to_string(), tx).await;
-        let sender = state.get_client_sender(&"test_client".to_string()).await;
+        let sender = state.get_client_sender("test_client").await;
         assert!(sender.is_some());
     }
 
     #[tokio::test]
     async fn test_get_client_sender_not_found() {
         let state = BrokerState::new();
-        let sender = state.get_client_sender(&"nonexistent".to_string()).await;
+        let sender = state.get_client_sender("nonexistent").await;
         assert!(sender.is_none());
     }
 
@@ -257,20 +506,18 @@ mod tests {
     async fn test_store_retained() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: true,
         });
-        state
-            .store_retained("test/topic".to_string(), message)
-            .await;
+        state.store_retained(Arc::from("test/topic"), message).await;
     }
 
     #[tokio::test]
     async fn test_delete_retained() {
         let state = BrokerState::new();
-        state.delete_retained(&"test/topic".to_string()).await;
+        state.delete_retained("test/topic").await;
     }
 
     #[tokio::test]
@@ -299,7 +546,7 @@ mod tests {
     async fn test_store_session_state_persistent() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
@@ -341,7 +588,7 @@ mod tests {
     async fn test_add_in_flight_message() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
@@ -359,7 +606,7 @@ mod tests {
     async fn test_remove_in_flight_message() {
         let state = BrokerState::new();
         let message = Arc::new(Message {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
@@ -382,5 +629,180 @@ mod tests {
         state
             .remove_in_flight_message(&"nonexistent".to_string(), 1)
             .await;
+    }
+    #[tokio::test]
+    async fn test_subscription_counts_and_remove_all() {
+        let state = BrokerState::new();
+        let client = "client1".to_string();
+        assert!(
+            state
+                .add_subscription("a/b".to_string(), client.clone())
+                .await
+        );
+        assert!(
+            state
+                .add_subscription("a/c".to_string(), client.clone())
+                .await
+        );
+        assert!(
+            !state
+                .add_subscription("a/b".to_string(), client.clone())
+                .await
+        );
+        assert_eq!(state.subscription_count("client1"), 2);
+
+        assert!(state.remove_subscription(&"a/b".to_string(), &client).await);
+        assert_eq!(state.subscription_count("client1"), 1);
+
+        state.remove_client_subscriptions(&client).await;
+        assert_eq!(state.subscription_count("client1"), 0);
+        let subscriptions = state.subscriptions.read().await;
+        assert!(subscriptions.find_matching("a/c").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_unregister_client_reports_ownership() {
+        let state = BrokerState::new();
+        let client = "test_client".to_string();
+        let (tx1, _rx1) = mpsc::channel(10);
+        let (tx2, _rx2) = mpsc::channel(10);
+        state.register_client(client.clone(), tx1.clone()).await;
+        // A newer connection replaces the sender: unregistering the old
+        // sender must report `false` and leave the new registration intact.
+        state.register_client(client.clone(), tx2.clone()).await;
+        assert!(!state.unregister_client(&client, &tx1).await);
+        assert!(state.get_client_sender(&client).await.is_some());
+
+        assert!(state.unregister_client(&client, &tx2).await);
+        assert!(state.get_client_sender(&client).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_client_generation_claim_supersedes_previous() {
+        let state = BrokerState::new();
+        let first = state.claim_client_generation(&"client1".to_string()).await;
+        assert!(state.client_generation_is_current("client1", first));
+
+        let second = state.claim_client_generation(&"client1".to_string()).await;
+        assert_ne!(first, second);
+        assert!(!state.client_generation_is_current("client1", first));
+        assert!(state.client_generation_is_current("client1", second));
+
+        // Generation 0 never owns an ID, and unknown IDs have no owner.
+        assert!(!state.client_generation_is_current("client1", 0));
+        assert!(!state.client_generation_is_current("unknown", second));
+    }
+
+    #[tokio::test]
+    async fn test_register_with_generation_rejects_stale() {
+        let state = BrokerState::new();
+        let client = "client1".to_string();
+        let gen1 = state.claim_client_generation(&client).await;
+        let (tx1, _rx1) = mpsc::channel(10);
+        assert!(
+            state
+                .register_client_with_generation(client.clone(), tx1, gen1)
+                .await
+        );
+
+        // Newer connection claims the ID; registering with the stale
+        // generation must fail and leave the newer registration untouched.
+        let gen2 = state.claim_client_generation(&client).await;
+        let (tx_stale, _rx_stale) = mpsc::channel(10);
+        assert!(
+            !state
+                .register_client_with_generation(client.clone(), tx_stale, gen1)
+                .await
+        );
+        let (tx2, _rx2) = mpsc::channel(10);
+        assert!(
+            state
+                .register_client_with_generation(client.clone(), tx2, gen2)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_conditional_mutations_reject_stale_generation() {
+        let state = BrokerState::new();
+        let client = "client1".to_string();
+        let gen1 = state.claim_client_generation(&client).await;
+        assert!(
+            state
+                .add_subscription("a/b".to_string(), client.clone())
+                .await
+        );
+        // Subscription added through the conditional path under gen1.
+        assert!(
+            state
+                .add_subscription_if_current("a/c".to_string(), client.clone(), gen1)
+                .await
+        );
+        assert_eq!(state.subscription_count(&client), 2);
+
+        // Takeover: gen2 is current now.
+        let gen2 = state.claim_client_generation(&client).await;
+        assert!(
+            !state
+                .add_subscription_if_current("a/d".to_string(), client.clone(), gen1)
+                .await
+        );
+        assert!(
+            !state
+                .remove_client_subscriptions_if_current(&client, gen1)
+                .await
+        );
+        assert_eq!(state.subscription_count(&client), 2);
+        assert!(
+            state
+                .remove_client_subscriptions_if_current(&client, gen2)
+                .await
+        );
+        assert_eq!(state.subscription_count(&client), 0);
+    }
+
+    #[tokio::test]
+    async fn test_store_session_state_if_current_rejects_stale() {
+        let state = BrokerState::new();
+        let client = "client1".to_string();
+        let gen1 = state.claim_client_generation(&client).await;
+        let gen2 = state.claim_client_generation(&client).await;
+
+        let stale = SessionState {
+            clean_session: false,
+            in_flight_messages: StdHashMap::new(),
+        };
+        assert!(
+            !state
+                .store_session_state_if_current(client.clone(), Some(gen1), stale)
+                .await
+        );
+        assert!(state.get_session_state(&client).await.is_none());
+
+        let current = SessionState {
+            clean_session: false,
+            in_flight_messages: StdHashMap::new(),
+        };
+        assert!(
+            state
+                .store_session_state_if_current(client.clone(), Some(gen2), current)
+                .await
+        );
+        assert!(state.get_session_state(&client).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_release_client_generation_is_conditional() {
+        let state = BrokerState::new();
+        let client = "client1".to_string();
+        let gen1 = state.claim_client_generation(&client).await;
+        let gen2 = state.claim_client_generation(&client).await;
+
+        // Releasing the stale generation must not reclaim the newer entry.
+        state.release_client_generation(&client, gen1);
+        assert!(state.client_generation_is_current(&client, gen2));
+
+        state.release_client_generation(&client, gen2);
+        assert!(!state.client_generation_is_current(&client, gen2));
     }
 }

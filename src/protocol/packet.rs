@@ -1,4 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::sync::Arc;
 
 use crate::{error::MqttError, protocol::types::QoS};
 use tracing::debug;
@@ -26,7 +27,7 @@ pub enum Packet {
         return_code: u8,
     },
     Publish {
-        topic: String,
+        topic: Arc<str>,
         qos: QoS,
         retain: bool,
         payload: Bytes,
@@ -243,7 +244,7 @@ impl Packet {
 
                 encode_remaining_length(buf, remaining_length);
 
-                buf.put_slice(b"MQTT");
+                encode_string(buf, "MQTT");
                 buf.put_u8(0x04); // Protocol level 4
 
                 let mut flags = 0x00;
@@ -282,6 +283,21 @@ impl Packet {
                 }
             }
         }
+    }
+}
+
+/// Declared remaining length of the first frame in `buf`, if its fixed
+/// header is complete. Returns `usize::MAX` for an invalid variable-length
+/// encoding so callers treating it as oversized reject the frame.
+/// Lets callers enforce a per-frame size limit before decoding a body
+/// that has already been fully buffered.
+pub(crate) fn frame_remaining_length(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 2 {
+        return None;
+    }
+    match decode_remaining_length(&buf[1..]) {
+        Ok((remaining, _)) => remaining,
+        Err(_) => Some(usize::MAX),
     }
 }
 
@@ -348,8 +364,19 @@ fn decode_bytes(buf: &mut BytesMut) -> Result<Bytes, MqttError> {
 }
 
 fn decode_string(buf: &mut BytesMut) -> Result<String, MqttError> {
-    let bytes = decode_bytes(buf)?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| MqttError::MalformedPacket)
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
+
+    let len = buf.get_u16() as usize;
+    if buf.len() < len {
+        return Err(MqttError::MalformedPacket);
+    }
+    let value = std::str::from_utf8(&buf[..len])
+        .map(str::to_owned)
+        .map_err(|_| MqttError::MalformedPacket)?;
+    buf.advance(len);
+    Ok(value)
 }
 
 /// Validate topic name per MQTT 3.1.1 spec
@@ -434,9 +461,25 @@ pub fn validate_client_id(client_id: &str) -> bool {
 }
 
 fn decode_connect(buf: &mut BytesMut, _remaining_length: usize) -> Result<Packet, MqttError> {
-    let protocol_name = decode_string(buf)?;
-    if protocol_name != "MQTT" && protocol_name != "MQIsdp" {
-        return Err(MqttError::InvalidProtocol(protocol_name));
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
+
+    let protocol_len = buf.get_u16() as usize;
+    if buf.len() < protocol_len {
+        return Err(MqttError::MalformedPacket);
+    }
+    let protocol_name = &buf[..protocol_len];
+    if protocol_name != b"MQTT" && protocol_name != b"MQIsdp" {
+        return Err(MqttError::InvalidProtocol(
+            String::from_utf8_lossy(protocol_name).into_owned(),
+        ));
+    }
+    buf.advance(protocol_len);
+
+    // Protocol level (1) + connect flags (1) + keep alive (2).
+    if buf.len() < 4 {
+        return Err(MqttError::MalformedPacket);
     }
 
     let _protocol_level = buf.get_u8();
@@ -469,7 +512,13 @@ fn decode_connect(buf: &mut BytesMut, _remaining_length: usize) -> Result<Packet
 
         validate_topic_name_bytes(&will_topic_bytes)?;
 
+        if buf.len() < 2 {
+            return Err(MqttError::MalformedPacket);
+        }
         let will_message_len = buf.get_u16() as usize;
+        if buf.len() < will_message_len {
+            return Err(MqttError::MalformedPacket);
+        }
         let will_message = buf.copy_to_bytes(will_message_len);
         Some(WillMessage {
             topic: will_topic_bytes,
@@ -504,6 +553,10 @@ fn decode_connect(buf: &mut BytesMut, _remaining_length: usize) -> Result<Packet
 }
 
 fn decode_connack(buf: &mut BytesMut) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
+
     let flags = buf.get_u8();
     let return_code = buf.get_u8();
 
@@ -523,16 +576,23 @@ fn decode_publish(
 
     let topic_bytes = decode_bytes(buf)?;
     validate_topic_name_bytes(&topic_bytes)?;
-    let topic = String::from_utf8(topic_bytes.to_vec()).map_err(|_| MqttError::MalformedPacket)?;
+    let topic: Arc<str> = std::str::from_utf8(&topic_bytes)
+        .map(Arc::from)
+        .map_err(|_| MqttError::MalformedPacket)?;
 
     let packet_id = if qos != QoS::AtMostOnce {
+        if buf.len() < 2 {
+            return Err(MqttError::MalformedPacket);
+        }
         Some(buf.get_u16())
     } else {
         None
     };
 
     let header_len = 2 + topic.len() + if qos != QoS::AtMostOnce { 2 } else { 0 };
-    let payload_len = remaining_length - header_len;
+    let payload_len = remaining_length
+        .checked_sub(header_len)
+        .ok_or(MqttError::MalformedPacket)?;
 
     let payload = buf.copy_to_bytes(payload_len);
 
@@ -546,11 +606,17 @@ fn decode_publish(
 }
 
 fn decode_puback(buf: &mut BytesMut) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     Ok(Packet::PubAck { packet_id })
 }
 
 fn decode_pubrec(buf: &mut BytesMut) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     Ok(Packet::PubRec { packet_id })
 }
@@ -560,16 +626,25 @@ fn decode_pubrel(buf: &mut BytesMut, flags: u8) -> Result<Packet, MqttError> {
     if qos != 0x01 {
         return Err(MqttError::MalformedPacket);
     }
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     Ok(Packet::PubRel { packet_id })
 }
 
 fn decode_pubcomp(buf: &mut BytesMut) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     Ok(Packet::PubComp { packet_id })
 }
 
 fn decode_subscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     let mut topics = Vec::new();
 
@@ -584,6 +659,9 @@ fn decode_subscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Packe
 
         bytes_read += 2 + topic.len();
 
+        if buf.is_empty() {
+            return Err(MqttError::MalformedPacket);
+        }
         let qos_byte = buf.get_u8();
         bytes_read += 1;
 
@@ -595,8 +673,14 @@ fn decode_subscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Packe
 }
 
 fn decode_suback(buf: &mut BytesMut, remaining_length: usize) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
-    let return_codes_bytes = buf.copy_to_bytes(remaining_length - 2);
+    let return_codes_len = remaining_length
+        .checked_sub(2)
+        .ok_or(MqttError::MalformedPacket)?;
+    let return_codes_bytes = buf.copy_to_bytes(return_codes_len);
     let mut return_codes = BytesMut::new();
     return_codes.extend_from_slice(&return_codes_bytes);
 
@@ -607,6 +691,9 @@ fn decode_suback(buf: &mut BytesMut, remaining_length: usize) -> Result<Packet, 
 }
 
 fn decode_unsubscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     let mut topics = Vec::new();
 
@@ -627,6 +714,9 @@ fn decode_unsubscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Pac
 }
 
 fn decode_unsuback(buf: &mut BytesMut) -> Result<Packet, MqttError> {
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
     let packet_id = buf.get_u16();
     Ok(Packet::UnsubAck { packet_id })
 }
@@ -742,7 +832,7 @@ mod tests {
     #[test]
     fn test_encode_publish_qos0() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::AtMostOnce,
             retain: false,
             payload: Bytes::from("payload"),
@@ -757,7 +847,7 @@ mod tests {
     #[test]
     fn test_encode_publish_qos1() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::AtLeastOnce,
             retain: false,
             payload: Bytes::from("payload"),
@@ -771,7 +861,7 @@ mod tests {
     #[test]
     fn test_encode_publish_qos2() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::ExactlyOnce,
             retain: false,
             payload: Bytes::from("payload"),
@@ -785,7 +875,7 @@ mod tests {
     #[test]
     fn test_encode_publish_retain() {
         let packet = Packet::Publish {
-            topic: "test/topic".to_string(),
+            topic: Arc::from("test/topic"),
             qos: QoS::AtMostOnce,
             retain: true,
             payload: Bytes::from("payload"),
@@ -1067,5 +1157,112 @@ mod tests {
     #[test]
     fn test_validate_client_id_too_long() {
         assert!(!validate_client_id("a".repeat(24).as_str()));
+    }
+
+    #[test]
+    fn test_decode_connect_empty_body_is_malformed_not_panic() {
+        // `10 00`: CONNECT with a zero-length body (no protocol-name prefix).
+        let mut buf = BytesMut::from(&[0x10, 0x00][..]);
+        assert!(matches!(
+            Packet::decode(&mut buf),
+            Err(MqttError::MalformedPacket)
+        ));
+    }
+
+    #[test]
+    fn test_decode_connect_missing_client_id_is_malformed_not_panic() {
+        // Full variable header but the client-ID length prefix is absent.
+        let mut buf = BytesMut::from(
+            &[
+                0x10, 0x0A, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x00,
+            ][..],
+        );
+        assert!(matches!(
+            Packet::decode(&mut buf),
+            Err(MqttError::MalformedPacket)
+        ));
+    }
+
+    #[test]
+    fn test_decode_connect_truncated_variable_header_is_malformed() {
+        // Protocol name present, but level/flags/keep-alive are cut short.
+        let mut buf =
+            BytesMut::from(&[0x10, 0x08, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02][..]);
+        assert!(matches!(
+            Packet::decode(&mut buf),
+            Err(MqttError::MalformedPacket)
+        ));
+    }
+
+    #[test]
+    fn test_decode_string_short_buffer_is_malformed_not_panic() {
+        assert!(matches!(
+            decode_string(&mut BytesMut::new()),
+            Err(MqttError::MalformedPacket)
+        ));
+        assert!(matches!(
+            decode_string(&mut BytesMut::from(&[0x00][..])),
+            Err(MqttError::MalformedPacket)
+        ));
+    }
+
+    #[test]
+    fn test_decode_short_puback_body_is_malformed_not_panic() {
+        let mut buf = BytesMut::from(&[0x40, 0x01, 0x00][..]);
+        assert!(matches!(
+            Packet::decode(&mut buf),
+            Err(MqttError::MalformedPacket)
+        ));
+    }
+
+    #[test]
+    fn test_frame_remaining_length() {
+        // Incomplete headers.
+        assert_eq!(frame_remaining_length(&[]), None);
+        assert_eq!(frame_remaining_length(&[0x30]), None);
+        assert_eq!(frame_remaining_length(&[0x30, 0x80]), None);
+        // Complete headers.
+        assert_eq!(frame_remaining_length(&[0x30, 0x00]), Some(0));
+        assert_eq!(frame_remaining_length(&[0x30, 0x7F, 0x00]), Some(127));
+        assert_eq!(frame_remaining_length(&[0x30, 0x80, 0x01]), Some(128));
+        // Invalid variable-length encoding (continuation past 4 bytes).
+        assert_eq!(
+            frame_remaining_length(&[0x30, 0x80, 0x80, 0x80, 0x80]),
+            Some(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn test_connect_encode_decode_roundtrip() {
+        let packet = Packet::Connect {
+            keep_alive: 60,
+            client_id: "p".to_string(),
+            clean_session: true,
+            username: None,
+            password: None,
+            will: None,
+        };
+        let mut buf = BytesMut::new();
+        packet.encode(&mut buf);
+
+        // The 2-byte protocol-name length prefix must be emitted, and the
+        // declared remaining length must match the bytes actually written.
+        assert_eq!(&buf[2..4], &[0x00, 0x04]);
+        assert_eq!(buf[1] as usize, buf.len() - 2);
+
+        let decoded = Packet::decode(&mut buf).unwrap().unwrap();
+        match decoded {
+            Packet::Connect {
+                keep_alive,
+                client_id,
+                clean_session,
+                ..
+            } => {
+                assert_eq!(keep_alive, 60);
+                assert_eq!(client_id, "p");
+                assert!(clean_session);
+            }
+            other => panic!("expected CONNECT, got {:?}", other),
+        }
     }
 }

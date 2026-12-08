@@ -1,36 +1,51 @@
+# FluxMQ benchmark configuration (single node, no clustering).
 server:
-  tcp:
-    v3:
-      addr: ":1883"
-      protocol: "v3"
-    v5:
-      addr: ":1884"
-      protocol: "v5"
-  websocket:
-    v3:
-      addr: ":8083"
-      path: "/mqtt"
-      protocol: "v3"
-    v5:
-      addr: ":8084"
-      path: "/mqtt"
-      protocol: "v5"
-  admin_api_addr: ":8082"
+  mqtt:
+    tcp:
+      v3:
+        addr: ":1883"
+        max_connections: 10000
+        read_timeout: "60s"
+        write_timeout: "60s"
+      v5:
+        addr: ":1884"
+        max_connections: 10000
+        read_timeout: "60s"
+        write_timeout: "60s"
+      tls: {}
+      mtls: {}
+    websocket:
+      v3:
+        addr: ":8083"
+        path: "/mqtt"
+      v5:
+        addr: ":8084"
+        path: "/mqtt"
+      tls: {}
+      mtls: {}
+  shutdown_timeout: "30s"
+
+broker:
+  max_message_size: 1048576
+  # Must be >= RETAINED_MESSAGES (default 20000 in compare.sh), otherwise
+  # the retained-memory test stores fewer messages than it publishes.
+  max_retained_messages: 20000
+  retry_interval: "20s"
+  max_retries: 0
+
+session:
+  max_sessions: 10000
+  default_expiry_interval: 300
+  max_offline_queue_size: 1000
+  max_inflight_messages: 1000
+
+storage:
+  type: "memory"
 
 cluster:
   enabled: false
-
-storage:
-  type: "badger"
-  badger_dir: "/var/lib/fluxmq/data"
-
-broker:
-  async_fan_out: false
-  fan_out_workers: 0
-
-session:
-  inflight_overflow: 0
-  pending_queue_size: 1000
+  node_id: "broker-1"
 
 log:
-  level: "info"
+  level: "error"
+  format: "text"

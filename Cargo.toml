@@ -12,7 +12,7 @@ async-trait = "0.1.92"
 bytes = { version = "1.12.2", features = ["serde"] }
 conf = { version = "0.4.5", features = ["completion"] }
 papaya = "0.2.5"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
