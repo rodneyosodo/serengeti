@@ -42,7 +42,10 @@ pub struct AuthManager {
 struct AuthData {
     enabled: bool,
     users: HashMap<String, User>,
-    acls: Vec<AclRule>,
+    /// ACL rules grouped by username, so the per-publish authorization
+    /// check only scans the publishing user's own rules instead of every
+    /// user's rules in the file.
+    acls: HashMap<String, Vec<AclRule>>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,7 +55,6 @@ struct User {
 
 #[derive(Debug, Clone)]
 struct AclRule {
-    username: String,
     topic_pattern: String,
     can_read: bool,
     can_write: bool,
@@ -64,7 +66,7 @@ impl AuthManager {
             inner: Arc::new(AuthData {
                 enabled: false,
                 users: HashMap::new(),
-                acls: Vec::new(),
+                acls: HashMap::new(),
             }),
         }
     }
@@ -86,8 +88,9 @@ impl AuthManager {
             );
         }
 
-        let mut acls = Vec::new();
+        let mut acls: HashMap<String, Vec<AclRule>> = HashMap::new();
         for acl_entry in auth_file.acls {
+            let rules = acls.entry(acl_entry.username).or_default();
             for permission in acl_entry.permissions {
                 let (can_read, can_write) = match permission.action.to_lowercase().as_str() {
                     "read" => (true, false),
@@ -98,8 +101,7 @@ impl AuthManager {
                     "all" => (true, true),
                     _ => (false, false),
                 };
-                acls.push(AclRule {
-                    username: acl_entry.username.clone(),
+                rules.push(AclRule {
                     topic_pattern: permission.topic,
                     can_read,
                     can_write,
@@ -165,11 +167,8 @@ impl AuthManager {
             return true;
         }
 
-        for rule in &self.inner.acls {
-            if rule.username == username
-                && rule.can_write
-                && topic_matches(topic, &rule.topic_pattern)
-            {
+        for rule in self.inner.acls.get(username).into_iter().flatten() {
+            if rule.can_write && topic_matches(topic, &rule.topic_pattern) {
                 debug!(
                     "User '{}' can publish to '{}' (matched ACL pattern '{}')",
                     username, topic, rule.topic_pattern
@@ -190,11 +189,8 @@ impl AuthManager {
             return true;
         }
 
-        for rule in &self.inner.acls {
-            if rule.username == username
-                && rule.can_read
-                && topic_matches(topic, &rule.topic_pattern)
-            {
+        for rule in self.inner.acls.get(username).into_iter().flatten() {
+            if rule.can_read && topic_matches(topic, &rule.topic_pattern) {
                 debug!(
                     "User '{}' can subscribe to '{}' (matched ACL pattern '{}')",
                     username, topic, rule.topic_pattern

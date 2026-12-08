@@ -166,13 +166,11 @@ fn bench_router_route(c: &mut Criterion) {
                         for i in 0..*n {
                             let (tx, _rx) = mpsc::channel(1024);
                             rt.block_on(async {
-                                state.register_client(format!("client{}", i), tx).await;
-                                state
-                                    .add_subscription(
-                                        "test/topic".to_string(),
-                                        format!("client{}", i),
-                                    )
-                                    .await;
+                                state.register_client(format!("client{}", i), tx);
+                                state.add_subscription(
+                                    "test/topic".to_string(),
+                                    format!("client{}", i),
+                                );
                             });
                         }
                         let message = Arc::new(Message {
@@ -220,6 +218,34 @@ fn bench_retained_storage(c: &mut Criterion) {
             |storage| {
                 rt.block_on(async {
                     black_box(storage.get_matching("test/retained/#").await.unwrap());
+                });
+            },
+            criterion::BatchSize::SmallInput,
+        )
+    });
+
+    // Exact-topic subscribes take the key-lookup fast path instead of
+    // scanning every retained message.
+    group.bench_function("memory_get_exact_1000", |b| {
+        b.iter_batched(
+            || {
+                let storage = Arc::new(serengeti::storage::RetainedMemoryStorage::new());
+                for i in 0..1000 {
+                    let msg = Arc::new(Message {
+                        topic: Arc::from(format!("test/retained/{}", i)),
+                        payload: Bytes::from_static(b"data"),
+                        qos: QoS::AtMostOnce,
+                        retain: true,
+                    });
+                    let _ = rt.block_on(
+                        storage.store_retained(Arc::from(format!("test/retained/{}", i)), msg),
+                    );
+                }
+                storage
+            },
+            |storage| {
+                rt.block_on(async {
+                    black_box(storage.get_matching("test/retained/500").await.unwrap());
                 });
             },
             criterion::BatchSize::SmallInput,

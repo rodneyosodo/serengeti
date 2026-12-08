@@ -177,9 +177,44 @@ impl Session {
 
         let mut park_at = self.last_activity + PARK_IDLE_DELAY;
 
-        loop {
+        'run: loop {
             if self.message_rx.is_some() && message_rx.is_none() {
                 message_rx = self.message_rx.take();
+            }
+
+            // Drain every complete packet already buffered without
+            // re-entering `select!` per packet: each select iteration
+            // recreates timer futures (keepalive/park deadlines) even
+            // when the next packet is sitting in `read_buf`. Pipelined
+            // publishers (one socket read carrying many packets) skip
+            // that overhead entirely. The drain stops as soon as the
+            // buffer no longer holds a complete frame, so message
+            // delivery below still gets serviced between socket batches.
+            while crate::protocol::packet::has_complete_frame(&self.read_buf) {
+                match self.read_packet().await {
+                    Ok(Some(packet)) => {
+                        self.last_activity = tokio::time::Instant::now();
+                        self.update_keepalive_deadline();
+                        park_at = self.last_activity + PARK_IDLE_DELAY;
+                        if let Err(e) = self.handle_packet(packet).await {
+                            error!("Error handling packet: {}", e);
+                            break 'run;
+                        }
+                    }
+                    Ok(None) => {
+                        debug!("Client disconnected");
+                        break 'run;
+                    }
+                    Err(e) => {
+                        error!("Error reading packet: {}", e);
+                        break 'run;
+                    }
+                }
+                if shutdown_token.is_cancelled() {
+                    debug!("Shutdown signal received, closing session");
+                    self.will_message = None;
+                    break 'run;
+                }
             }
 
             let keepalive_deadline = self.keepalive_deadline;
@@ -257,7 +292,7 @@ impl Session {
 
     async fn into_parked(mut self: Box<Self>) -> ParkedSession {
         if let (Some(client_id), Some(sender)) = (&self.client_id, &self.message_tx) {
-            self.state.unregister_client(client_id, sender).await;
+            self.state.unregister_client(client_id, sender);
         }
         // No subscriber can target this client while parked, so the channel
         // is dropped and recreated on resume instead of being kept alive.
@@ -307,14 +342,11 @@ impl Session {
         // Generation check and sender registration are one atomic step
         // under the ownership lock; a stale parked entry fails here even
         // if it was superseded after any earlier check.
-        if !state
-            .register_client_with_generation(
-                parked.client_id.clone(),
-                tx.clone(),
-                parked.generation,
-            )
-            .await
-        {
+        if !state.register_client_with_generation(
+            parked.client_id.clone(),
+            tx.clone(),
+            parked.generation,
+        ) {
             debug!(
                 "Dropping stale parked session for '{}' (generation {} superseded)",
                 parked.client_id, parked.generation
@@ -417,18 +449,17 @@ impl Session {
             // subscriptions to this cleanup. Sessions without a generation
             // (manually built) fall back to the sender-ownership check.
             let owns_client = match &self.message_tx {
-                Some(sender) => self.state.unregister_client(client_id, sender).await,
+                Some(sender) => self.state.unregister_client(client_id, sender),
                 None => false,
             };
             if self.clean_session {
                 match self.generation {
                     Some(generation) => {
                         self.state
-                            .remove_client_subscriptions_if_current(client_id, generation)
-                            .await;
+                            .remove_client_subscriptions_if_current(client_id, generation);
                     }
                     None if owns_client => {
-                        self.state.remove_client_subscriptions(client_id).await;
+                        self.state.remove_client_subscriptions(client_id);
                     }
                     None => {}
                 }
@@ -461,13 +492,11 @@ impl Session {
             // `store_session_state_if_current`); a stale snapshot must not
             // overwrite a newer connection's in-flight state.
             if !self.clean_session {
-                self.state
-                    .store_session_state_if_current(
-                        client_id.clone(),
-                        self.generation,
-                        session_state,
-                    )
-                    .await;
+                self.state.store_session_state_if_current(
+                    client_id.clone(),
+                    self.generation,
+                    session_state,
+                );
             }
 
             if let Some(generation) = self.generation {
@@ -695,9 +724,7 @@ impl Session {
                     qos.pending_acks.remove(&packet_id);
                 }
                 if let Some(client_id) = &self.client_id {
-                    self.state
-                        .remove_in_flight_message(client_id, packet_id)
-                        .await;
+                    self.state.remove_in_flight_message(client_id, packet_id);
                 }
                 Ok(())
             }
@@ -804,7 +831,7 @@ impl Session {
                 // Claim ownership of this client ID. Any parked entry for
                 // the same ID now holds a stale generation and will be
                 // dropped instead of resuming over this connection.
-                let generation = self.state.claim_client_generation(&actual_client_id).await;
+                let generation = self.state.claim_client_generation(&actual_client_id);
                 self.generation = Some(generation);
                 generation
             }
@@ -812,8 +839,7 @@ impl Session {
 
         if clean_session {
             self.state
-                .remove_client_subscriptions_if_current(&actual_client_id, generation)
-                .await;
+                .remove_client_subscriptions_if_current(&actual_client_id, generation);
         }
         self.subscription_count = self.state.subscription_count(&actual_client_id);
 
@@ -823,7 +849,6 @@ impl Session {
         if !self
             .state
             .register_client_with_generation(actual_client_id.clone(), tx, generation)
-            .await
         {
             warn!(
                 "CONNECT for '{}' superseded during registration; dropping",
@@ -834,7 +859,7 @@ impl Session {
         self.client_id = Some(actual_client_id.clone());
 
         if !clean_session
-            && let Some(session_state) = self.state.get_session_state(&actual_client_id).await
+            && let Some(session_state) = self.state.get_session_state(&actual_client_id)
         {
             if let Some(qos) = self.qos.as_deref_mut() {
                 qos.in_flight_packet_ids.clear();
@@ -1041,16 +1066,14 @@ impl Session {
             // state for a client ID a newer connection now owns. The
             // conditional add revalidates generation under the trie lock.
             let added = match self.generation {
-                Some(generation) => {
-                    self.state
-                        .add_subscription_if_current(topic.clone(), client_id.clone(), generation)
-                        .await
-                }
-                None => {
-                    self.state
-                        .add_subscription(topic.clone(), client_id.clone())
-                        .await
-                }
+                Some(generation) => self.state.add_subscription_if_current(
+                    topic.clone(),
+                    client_id.clone(),
+                    generation,
+                ),
+                None => self
+                    .state
+                    .add_subscription(topic.clone(), client_id.clone()),
             };
             if self.generation.is_some_and(|generation| {
                 !self
@@ -1145,12 +1168,10 @@ impl Session {
                 // Superseded sessions must not remove the newer owner's
                 // subscriptions (conditional removal revalidates under lock).
                 let removed = match self.generation {
-                    Some(generation) => {
-                        self.state
-                            .remove_subscription_if_current(&topic, client_id, generation)
-                            .await
-                    }
-                    None => self.state.remove_subscription(&topic, client_id).await,
+                    Some(generation) => self
+                        .state
+                        .remove_subscription_if_current(&topic, client_id, generation),
+                    None => self.state.remove_subscription(&topic, client_id),
                 };
                 if removed {
                     self.subscription_count = self.subscription_count.saturating_sub(1);
@@ -1284,13 +1305,8 @@ impl Session {
             && message.qos != QoS::AtMostOnce
             && !self.clean_session
         {
-            Box::pin(self.state.add_in_flight_message(
-                client_id,
-                pid,
-                message.clone(),
-                message.qos,
-            ))
-            .await;
+            self.state
+                .add_in_flight_message(client_id, pid, message.clone(), message.qos);
             self.qos_mut()
                 .pending_acks
                 .insert(pid, (message.qos, Arc::clone(&message)));
@@ -1767,12 +1783,12 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         session.message_tx = Some(tx.clone());
         session.message_rx = Some(rx);
-        session.generation = Some(state.claim_client_generation(&client_id).await);
-        state.register_client(client_id.clone(), tx).await;
+        session.generation = Some(state.claim_client_generation(&client_id));
+        state.register_client(client_id.clone(), tx);
 
         let parked = Box::new(session).into_parked().await;
         assert_eq!(parked.client_id, client_id);
-        assert!(state.get_client_sender(&client_id).await.is_none());
+        assert!(state.get_client_sender(&client_id).is_none());
 
         let resumed = Session::resume(
             parked,
@@ -1790,7 +1806,7 @@ mod tests {
         assert_eq!(resumed.client_id.as_deref(), Some("parked-client"));
         assert!(resumed.clean_session);
         assert_eq!(resumed.keep_alive, 30);
-        assert!(state.get_client_sender(&client_id).await.is_some());
+        assert!(state.get_client_sender(&client_id).is_some());
     }
 
     #[tokio::test]
@@ -1821,12 +1837,10 @@ mod tests {
         // registers and subscribes.
         let (old_tx, _old_rx) = mpsc::channel(16);
         session.message_tx = Some(old_tx.clone());
-        state.register_client(client_id.clone(), old_tx).await;
+        state.register_client(client_id.clone(), old_tx);
         let (new_tx, _new_rx) = mpsc::channel(16);
-        state.register_client(client_id.clone(), new_tx).await;
-        state
-            .add_subscription("sensors/temp".to_string(), client_id.clone())
-            .await;
+        state.register_client(client_id.clone(), new_tx);
+        state.add_subscription("sensors/temp".to_string(), client_id.clone());
         assert_eq!(state.subscription_count(&client_id), 1);
 
         // The old clean session ends: it must not remove the newer
@@ -1834,8 +1848,8 @@ mod tests {
         session.cleanup().await;
 
         assert_eq!(state.subscription_count(&client_id), 1);
-        assert!(state.get_client_sender(&client_id).await.is_some());
-        let subscriptions = state.subscriptions.read().await;
+        assert!(state.get_client_sender(&client_id).is_some());
+        let subscriptions = state.subscriptions_read();
         assert_eq!(subscriptions.find_matching("sensors/temp").len(), 1);
     }
 }

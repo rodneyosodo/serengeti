@@ -84,6 +84,15 @@ impl RetainedStorage for RetainedMemoryStorage {
     ) -> Result<Vec<(Arc<str>, Arc<Message>)>, MqttError> {
         let guard = self.storage.pin();
 
+        // Fast path: a filter without wildcards is an exact topic lookup,
+        // not a scan over every retained message.
+        if !crate::utils::has_wildcards(pattern) {
+            return Ok(match guard.get(pattern) {
+                Some(msg) => vec![(Arc::from(pattern), Arc::new(msg.clone()))],
+                None => Vec::new(),
+            });
+        }
+
         // Collect matching entries - no lock held during iteration
         let matching: Vec<(Arc<str>, Arc<Message>)> = guard
             .iter()
@@ -153,6 +162,35 @@ mod tests {
 
         let result = storage.get_retained("test/topic").await.unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_matching_exact_is_fast_path() {
+        // Guard the exact-lookup fast path: with 50k retained messages a
+        // full scan + topic matching takes tens of milliseconds, while
+        // the key lookup is microseconds. The bound is generous (100x
+        // headroom) so it only fails if the fast path is removed.
+        let storage = RetainedMemoryStorage::new();
+        for i in 0..50_000 {
+            let topic = Arc::from(format!("test/retained/{i}"));
+            let message = Arc::new(Message {
+                topic: Arc::clone(&topic),
+                payload: Bytes::from_static(b"data"),
+                qos: crate::protocol::types::QoS::AtMostOnce,
+                retain: true,
+            });
+            storage.store_retained(topic, message).await.unwrap();
+        }
+
+        let began = std::time::Instant::now();
+        let matching = storage.get_matching("test/retained/25000").await.unwrap();
+        let elapsed = began.elapsed();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].0.as_ref(), "test/retained/25000");
+        assert!(
+            elapsed < std::time::Duration::from_millis(5),
+            "exact retained lookup took {elapsed:?}, expected the key-lookup fast path"
+        );
     }
 
     #[tokio::test]

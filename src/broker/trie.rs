@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Subscriber identifiers are reference counted so matching a publish does
@@ -16,17 +16,53 @@ fn split_first(level: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Child edges of a trie node. Most nodes have very few children, so they
+/// live in a plain `Vec` — linear scans over a handful of short level
+/// strings beat hashing, and an empty `Vec` costs no allocation and far
+/// less memory than an empty `HashMap`. Nodes with many children (a
+/// broker can easily have thousands of sibling topics) promote to a
+/// `HashMap` so lookup stays O(1). The map variant is boxed to keep the
+/// node compact.
+#[derive(Debug)]
+#[allow(clippy::box_collection)] // Boxing keeps TrieNode at 88 bytes; intentional.
+enum Children {
+    Small(Vec<(Box<str>, TrieNode)>),
+    Large(Box<HashMap<Box<str>, TrieNode>>),
+}
+
+impl Default for Children {
+    fn default() -> Self {
+        Children::Small(Vec::new())
+    }
+}
+
+/// Above this many children a node promotes from `Small` to `Large`.
+const LARGE_CHILDREN_THRESHOLD: usize = 16;
+
+/// Insert `client_id` into a subscriber list, returning `true` if newly
+/// added. Subscriber sets are almost always tiny (one fan-out topic
+/// rarely has hundreds of subscribers), so a linear scan is cheaper —
+/// and much smaller — than a `HashSet` per trie node.
+#[inline]
+fn insert_subscriber(list: &mut Vec<SubscriberId>, client_id: SubscriberId) -> bool {
+    if list.contains(&client_id) {
+        return false;
+    }
+    list.push(client_id);
+    true
+}
+
 /// A node in the topic trie representing one level of the topic hierarchy
 #[derive(Debug, Default)]
 struct TrieNode {
     /// Clients subscribed at this exact path
-    subscribers: HashSet<SubscriberId>,
+    subscribers: Vec<SubscriberId>,
     /// Children nodes for exact topic level matches
-    children: HashMap<String, TrieNode>,
+    children: Children,
     /// Single-level wildcard '+' node
     single_wildcard: Option<Box<TrieNode>>,
     /// Multi-level wildcard '#' subscribers (terminal node)
-    multi_wildcard_subscribers: HashSet<SubscriberId>,
+    multi_wildcard_subscribers: Vec<SubscriberId>,
 }
 
 impl TrieNode {
@@ -34,16 +70,82 @@ impl TrieNode {
         Self::default()
     }
 
+    #[inline]
+    fn children_is_empty(&self) -> bool {
+        match &self.children {
+            Children::Small(list) => list.is_empty(),
+            Children::Large(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn child(&self, level: &str) -> Option<&TrieNode> {
+        match &self.children {
+            Children::Small(list) => list.iter().find(|(k, _)| &**k == level).map(|(_, n)| n),
+            Children::Large(map) => map.get(level),
+        }
+    }
+
+    #[inline]
+    fn child_mut(&mut self, level: &str) -> Option<&mut TrieNode> {
+        match &mut self.children {
+            Children::Small(list) => list.iter_mut().find(|(k, _)| &**k == level).map(|(_, n)| n),
+            Children::Large(map) => map.get_mut(level),
+        }
+    }
+
+    fn remove_child(&mut self, level: &str) {
+        match &mut self.children {
+            Children::Small(list) => {
+                if let Some(pos) = list.iter().position(|(k, _)| &**k == level) {
+                    list.swap_remove(pos);
+                }
+            }
+            Children::Large(map) => {
+                map.remove(level);
+            }
+        }
+    }
+
+    /// Get or create the child node for `level`, promoting a `Small`
+    /// child list to a `Large` map once it outgrows linear scans.
+    fn child_or_insert(&mut self, level: &str) -> &mut TrieNode {
+        if let Children::Small(list) = &self.children
+            && list.len() > LARGE_CHILDREN_THRESHOLD
+        {
+            let Children::Small(list) = std::mem::take(&mut self.children) else {
+                unreachable!()
+            };
+            self.children = Children::Large(Box::new(list.into_iter().collect()));
+        }
+        match &mut self.children {
+            Children::Small(list) => {
+                if let Some(pos) = list.iter().position(|(k, _)| &**k == level) {
+                    &mut list[pos].1
+                } else {
+                    list.push((Box::from(level), TrieNode::new()));
+                    &mut list.last_mut().expect("just pushed").1
+                }
+            }
+            Children::Large(map) => {
+                if !map.contains_key(level) {
+                    map.insert(Box::from(level), TrieNode::new());
+                }
+                map.get_mut(level).expect("child present")
+            }
+        }
+    }
+
     /// Insert a subscriber into the trie at this node's level
     fn insert(&mut self, remaining: Option<&str>, client_id: SubscriberId) -> bool {
         let Some(remaining) = remaining else {
-            return self.subscribers.insert(client_id);
+            return insert_subscriber(&mut self.subscribers, client_id);
         };
 
         let (current, rest) = split_first(remaining);
 
         match current {
-            "#" => self.multi_wildcard_subscribers.insert(client_id),
+            "#" => insert_subscriber(&mut self.multi_wildcard_subscribers, client_id),
             "+" => {
                 let node = self
                     .single_wildcard
@@ -51,16 +153,28 @@ impl TrieNode {
                 node.insert(rest, Arc::clone(&client_id))
             }
             _ => {
-                let node = self.children.entry(current.to_string()).or_default();
+                let node = self.child_or_insert(current);
                 node.insert(rest, client_id)
             }
+        }
+    }
+
+    /// Remove a subscriber from a list, returning `true` if present.
+    #[inline]
+    fn remove_subscriber(list: &mut Vec<SubscriberId>, client_id: &str) -> bool {
+        match list.iter().position(|id| &**id == client_id) {
+            Some(pos) => {
+                list.swap_remove(pos);
+                true
+            }
+            None => false,
         }
     }
 
     /// Remove a subscriber from the trie
     fn remove(&mut self, remaining: Option<&str>, client_id: &str) -> (bool, bool) {
         let Some(remaining) = remaining else {
-            let removed = self.subscribers.remove(client_id);
+            let removed = Self::remove_subscriber(&mut self.subscribers, client_id);
             return (removed, self.is_empty());
         };
 
@@ -69,7 +183,7 @@ impl TrieNode {
 
         match current {
             "#" => {
-                removed = self.multi_wildcard_subscribers.remove(client_id);
+                removed = Self::remove_subscriber(&mut self.multi_wildcard_subscribers, client_id);
             }
             "+" => {
                 if let Some(node) = &mut self.single_wildcard {
@@ -81,11 +195,11 @@ impl TrieNode {
                 }
             }
             _ => {
-                if let Some(node) = self.children.get_mut(current) {
+                if let Some(node) = self.child_mut(current) {
                     let (child_removed, empty) = node.remove(rest, client_id);
                     removed = child_removed;
                     if empty {
-                        self.children.remove(current);
+                        self.remove_child(current);
                     }
                 }
             }
@@ -96,8 +210,8 @@ impl TrieNode {
 
     /// Remove every subscription belonging to one client.
     fn remove_all(&mut self, client_id: &str) -> (bool, bool) {
-        let mut removed = self.subscribers.remove(client_id);
-        removed |= self.multi_wildcard_subscribers.remove(client_id);
+        let mut removed = Self::remove_subscriber(&mut self.subscribers, client_id);
+        removed |= Self::remove_subscriber(&mut self.multi_wildcard_subscribers, client_id);
 
         if let Some(node) = &mut self.single_wildcard {
             let (child_removed, empty) = node.remove_all(client_id);
@@ -107,16 +221,21 @@ impl TrieNode {
             }
         }
 
-        let mut empty_children = Vec::new();
-        for (level, node) in self.children.iter_mut() {
-            let (child_removed, empty) = node.remove_all(client_id);
-            removed |= child_removed;
-            if empty {
-                empty_children.push(level.clone());
+        match &mut self.children {
+            Children::Small(list) => {
+                list.retain_mut(|(_, node)| {
+                    let (child_removed, empty) = node.remove_all(client_id);
+                    removed |= child_removed;
+                    !empty
+                });
             }
-        }
-        for level in empty_children {
-            self.children.remove(&level);
+            Children::Large(map) => {
+                map.retain(|_, node| {
+                    let (child_removed, empty) = node.remove_all(client_id);
+                    removed |= child_removed;
+                    !empty
+                });
+            }
         }
 
         (removed, self.is_empty())
@@ -125,7 +244,7 @@ impl TrieNode {
     /// Check if this node has no subscribers or children
     fn is_empty(&self) -> bool {
         self.subscribers.is_empty()
-            && self.children.is_empty()
+            && self.children_is_empty()
             && self.single_wildcard.is_none()
             && self.multi_wildcard_subscribers.is_empty()
     }
@@ -141,7 +260,7 @@ impl TrieNode {
 
         let (current, rest) = split_first(remaining);
 
-        if let Some(node) = self.children.get(current) {
+        if let Some(node) = self.child(current) {
             node.find_matching(rest, result);
         }
 
@@ -391,6 +510,39 @@ mod tests {
         assert!(trie.find_matching("a/").is_empty());
         assert!(has(&trie.find_matching("a"), "client2"));
     }
+    #[test]
+    fn test_node_size_is_compact() {
+        // Regression guard for the memory goal: a node used to carry two
+        // HashSets and a HashMap (~152 bytes before allocations). Compact
+        // Vec subscriber lists plus a hybrid child map keep it under 96
+        // bytes; every subscription level saves the difference for the
+        // life of the broker.
+        let size = std::mem::size_of::<TrieNode>();
+        assert!(size <= 96, "TrieNode is {size} bytes, expected <= 96");
+    }
+
+    #[test]
+    fn test_many_sibling_topics_promote_children() {
+        // More than LARGE_CHILDREN_THRESHOLD siblings forces the Small ->
+        // Large promotion; lookups and removals must keep working.
+        let mut trie = TopicTrie::new();
+        for i in 0..100 {
+            trie.insert(&format!("root/leaf{i}"), &format!("client{i}"));
+        }
+        assert!(has(&trie.find_matching("root/leaf42"), "client42"));
+        assert!(has(&trie.find_matching("root/leaf99"), "client99"));
+        assert!(trie.find_matching("root/leaf100").is_empty());
+        trie.remove("root/leaf42", "client42");
+        assert!(trie.find_matching("root/leaf42").is_empty());
+        assert!(has(&trie.find_matching("root/leaf43"), "client43"));
+        // Reinsert after removal.
+        trie.insert("root/leaf42", "client42");
+        assert!(has(&trie.find_matching("root/leaf42"), "client42"));
+        assert!(trie.remove_all("client42"));
+        assert!(trie.find_matching("root/leaf42").is_empty());
+        assert!(has(&trie.find_matching("root/leaf43"), "client43"));
+    }
+
     #[test]
     fn test_remove_all_client_subscriptions() {
         let mut trie = TopicTrie::new();
