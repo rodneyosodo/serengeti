@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::error;
+use tracing::{debug, error};
 use uuid::Uuid;
 
 /// A connection handed to the parking task by the accept loop, or a session
@@ -89,8 +89,11 @@ enum Parked {
 }
 
 /// Holds idle connections without a Tokio task, a session allocation, or a
-/// per-connection mpsc channel. A single task polls sockets and creates a
-/// session only when bytes are ready.
+/// per-connection mpsc channel. A single task probes sockets with
+/// nonblocking reads and dispatches handshake/promotion work to tracked
+/// tasks, creating a session only when bytes are ready. Probing still costs
+/// one `read` syscall per parked socket per sweep, but sweeps yield between
+/// batches so they cannot starve the runtime.
 pub(crate) struct ParkingLot {
     incoming: Arc<IncomingQueue>,
     handle: JoinHandle<()>,
@@ -137,6 +140,10 @@ impl ParkingLot {
     }
 }
 
+/// Number of parked entries probed before yielding to the runtime, so a
+/// large sweep cannot starve incoming notifications or other tasks.
+const PARK_BATCH: usize = 64;
+
 async fn parking_loop(config: ParkingConfig) {
     let mut parked: Vec<Parked> = Vec::new();
     let mut next: Vec<Parked> = Vec::new();
@@ -146,6 +153,7 @@ async fn parking_loop(config: ParkingConfig) {
 
     loop {
         tokio::select! {
+            biased;
             _ = config.shutdown_token.cancelled() => {
                 // Broker shutdown suppresses wills, matching active sessions.
                 parked.clear();
@@ -154,7 +162,10 @@ async fn parking_loop(config: ParkingConfig) {
             _ = config.incoming.notified() => {
                 let mut incoming = Vec::new();
                 config.incoming.drain_into(&mut incoming);
-                for item in incoming {
+                for (index, item) in incoming.into_iter().enumerate() {
+                    if index > 0 && index % PARK_BATCH == 0 {
+                        tokio::task::yield_now().await;
+                    }
                     match item {
                         Incoming::Raw { stream } => {
                             let entry = Parked::Handshake {
@@ -163,9 +174,7 @@ async fn parking_loop(config: ParkingConfig) {
                                 deadline: tokio::time::Instant::now()
                                     + Duration::from_secs(10),
                             };
-                            if let Some(entry) = process_parked(entry, &config).await {
-                                parked.push(entry);
-                            }
+                            dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
                         }
                         Incoming::Idle(session) => parked.push(Parked::Idle(session)),
                     }
@@ -173,10 +182,11 @@ async fn parking_loop(config: ParkingConfig) {
             }
             _ = ticker.tick() => {
                 next.clear();
-                for entry in parked.drain(..) {
-                    if let Some(entry) = process_parked(entry, &config).await {
-                        next.push(entry);
+                for (index, entry) in parked.drain(..).enumerate() {
+                    if index > 0 && index % PARK_BATCH == 0 {
+                        tokio::task::yield_now().await;
                     }
+                    dispatch_probe(probe_parked(entry, &config), &config, &mut next);
                 }
                 std::mem::swap(&mut parked, &mut next);
             }
@@ -196,7 +206,32 @@ fn read_available(
     Ok(n)
 }
 
-async fn process_parked(entry: Parked, config: &ParkingConfig) -> Option<Parked> {
+/// A CONNECT packet decoded from a raw socket, ready for the async
+/// handshake work (auth, session-state lookup, subscription cleanup).
+struct ConnectReady {
+    stream: StdTcpStream,
+    read_buf: BytesMut,
+    client_id: String,
+    clean_session: bool,
+    keep_alive: u16,
+    username: Option<String>,
+    password: Option<String>,
+    will: Option<crate::protocol::packet::WillMessage>,
+}
+
+enum ProbeOutcome {
+    Stay(Parked),
+    Handshake(ConnectReady),
+    PromoteIdle(ParkedSession),
+    Expire(ParkedSession),
+    Drop,
+}
+
+/// Probe one parked entry with a single nonblocking read. This never
+/// awaits: slow work (CONNECT handshake, promotion, expiry cleanup) is
+/// dispatched to tracked tasks by `dispatch_probe`, so one entry cannot
+/// stall the sweep or incoming notifications.
+fn probe_parked(entry: Parked, config: &ParkingConfig) -> ProbeOutcome {
     let mut scratch = [0u8; 4096];
     match entry {
         Parked::Handshake {
@@ -205,17 +240,19 @@ async fn process_parked(entry: Parked, config: &ParkingConfig) -> Option<Parked>
             deadline,
         } => {
             if deadline <= tokio::time::Instant::now() {
-                return None;
+                return ProbeOutcome::Drop;
             }
 
             match read_available(&mut stream, &mut read_buf, &mut scratch) {
-                Ok(0) => None,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(Parked::Handshake {
-                    stream,
-                    read_buf,
-                    deadline,
-                }),
-                Err(_) => None,
+                Ok(0) => ProbeOutcome::Drop,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    ProbeOutcome::Stay(Parked::Handshake {
+                        stream,
+                        read_buf,
+                        deadline,
+                    })
+                }
+                Err(_) => ProbeOutcome::Drop,
                 Ok(_) => match Packet::decode(&mut read_buf) {
                     Ok(Some(Packet::Connect {
                         client_id,
@@ -224,55 +261,85 @@ async fn process_parked(entry: Parked, config: &ParkingConfig) -> Option<Parked>
                         username,
                         password,
                         will,
-                    })) => {
-                        handshake(
-                            stream,
-                            read_buf,
-                            client_id,
-                            clean_session,
-                            keep_alive,
-                            username,
-                            password,
-                            will,
-                            config,
-                        )
-                        .await
-                    }
-                    Ok(Some(_)) => None,
-                    Ok(None) => Some(Parked::Handshake {
+                    })) => ProbeOutcome::Handshake(ConnectReady {
+                        stream,
+                        read_buf,
+                        client_id,
+                        clean_session,
+                        keep_alive,
+                        username,
+                        password,
+                        will,
+                    }),
+                    Ok(Some(_)) => ProbeOutcome::Drop,
+                    Ok(None) => ProbeOutcome::Stay(Parked::Handshake {
                         stream,
                         read_buf,
                         deadline,
                     }),
-                    Err(_) => None,
+                    Err(_) => ProbeOutcome::Drop,
                 },
             }
         }
         Parked::Idle(mut session) => {
+            // A newer connection owns this client ID: drop the stale entry
+            // without expiring or resuming it over the newer connection.
+            if !config
+                .state
+                .client_generation_is_current(&session.client_id, session.generation)
+            {
+                return ProbeOutcome::Drop;
+            }
             if session
                 .keepalive_deadline
                 .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
             {
-                expire(session, config.clone(), false);
-                return None;
+                return ProbeOutcome::Expire(session);
             }
             match read_available(&mut session.stream, &mut session.read_buf, &mut scratch) {
-                Ok(0) => {
-                    expire(session, config.clone(), false);
-                    None
+                Ok(0) => ProbeOutcome::Expire(session),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    ProbeOutcome::Stay(Parked::Idle(session))
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(Parked::Idle(session)),
-                Err(_) => {
-                    expire(session, config.clone(), false);
-                    None
-                }
-                Ok(_) => {
-                    promote_idle(session, config.clone());
-                    None
-                }
+                Err(_) => ProbeOutcome::Expire(session),
+                Ok(_) => ProbeOutcome::PromoteIdle(session),
             }
         }
     }
+}
+
+fn dispatch_probe(outcome: ProbeOutcome, config: &ParkingConfig, parked: &mut Vec<Parked>) {
+    match outcome {
+        ProbeOutcome::Stay(entry) => parked.push(entry),
+        ProbeOutcome::Handshake(ready) => spawn_handshake(ready, config.clone()),
+        ProbeOutcome::PromoteIdle(session) => promote_idle(session, config.clone()),
+        ProbeOutcome::Expire(session) => expire(session, config.clone(), false),
+        ProbeOutcome::Drop => {}
+    }
+}
+
+/// Run the CONNECT handshake on a tracked task instead of awaiting it in
+/// the parking sweep. On success the resulting idle session re-enters the
+/// lot through the incoming queue; promotion paths spawn their own tasks.
+fn spawn_handshake(ready: ConnectReady, config: ParkingConfig) {
+    let task_tracker = config.task_tracker.clone();
+    task_tracker.spawn(async move {
+        let parked = handshake(
+            ready.stream,
+            ready.read_buf,
+            ready.client_id,
+            ready.clean_session,
+            ready.keep_alive,
+            ready.username,
+            ready.password,
+            ready.will,
+            &config,
+        )
+        .await;
+        if let Some(Parked::Idle(session)) = parked {
+            config.incoming.push(Incoming::Idle(session));
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,6 +373,10 @@ async fn handshake(
     } else {
         client_id
     };
+
+    // Claim ownership of this client ID: any parked entry for the same ID
+    // now holds a stale generation and will be dropped on its next probe.
+    let generation = config.state.claim_client_generation(&client_id);
 
     // A persistent session with in-flight messages needs the full CONNECT
     // path so it can resend them. Re-encode CONNECT and prepend any bytes the
@@ -351,6 +422,7 @@ async fn handshake(
     let parked = ParkedSession {
         stream,
         client_id,
+        generation,
         read_buf,
         keepalive_deadline,
         clean_session,
@@ -382,7 +454,7 @@ fn send_connack(stream: &mut StdTcpStream, return_code: u8) -> io::Result<()> {
 
 fn promote_idle(parked: ParkedSession, config: ParkingConfig) {
     config.task_tracker.spawn(async move {
-        let session = Session::resume(
+        let Some(session) = Session::resume(
             parked,
             config.state.clone(),
             config.buffer_size,
@@ -393,7 +465,13 @@ fn promote_idle(parked: ParkedSession, config: ParkingConfig) {
             config.auth_manager.clone(),
             config.shutdown_token.clone(),
         )
-        .await;
+        .await
+        else {
+            // Stale generation: a newer connection owns this client ID.
+            // Dropping the parked stream disconnects the old socket.
+            debug!("Not resuming stale parked session");
+            return;
+        };
         match session.run().await {
             Ok(RunOutcome::Parked(parked)) => {
                 config.incoming.push(Incoming::Idle(parked));
@@ -441,6 +519,19 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
         return;
     }
 
+    // A stale parked entry must not clean up (or publish the will of) a
+    // client ID that a newer connection now owns.
+    if !config
+        .state
+        .client_generation_is_current(&parked.client_id, parked.generation)
+    {
+        debug!(
+            "Not expiring stale parked session for '{}'",
+            parked.client_id
+        );
+        return;
+    }
+
     // A clean session with no will has nothing to clean up: it was never
     // registered and owns no subscriptions or in-flight state. Dropping the
     // socket is enough, and avoids allocating a Session for every short-lived
@@ -465,7 +556,7 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
     }
 
     config.task_tracker.spawn(async move {
-        let session = Session::resume(
+        if let Some(session) = Session::resume(
             parked,
             config.state.clone(),
             config.buffer_size,
@@ -476,7 +567,9 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
             config.auth_manager.clone(),
             config.shutdown_token.clone(),
         )
-        .await;
-        session.cleanup_parked(false).await;
+        .await
+        {
+            session.cleanup_parked(false).await;
+        }
     });
 }

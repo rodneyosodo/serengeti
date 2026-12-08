@@ -104,11 +104,15 @@ impl Broker {
             }
         }
 
+        // Wait for the parking loop first: it can spawn tracked work
+        // (handshakes, promotions, expiry cleanup). Closing/waiting the
+        // tracker first could return before a late spawn, cutting that
+        // work off when the runtime shuts down.
+        parking.wait().await;
         task_tracker.close();
 
         info!("Waiting for all active sessions to complete...");
         task_tracker.wait().await;
-        parking.wait().await;
 
         info!("All sessions completed");
         Ok(())

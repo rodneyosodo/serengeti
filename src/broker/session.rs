@@ -48,6 +48,9 @@ pub struct Session {
     next_packet_id: u16,
     qos: Option<Box<QosState>>,
     clean_session: bool,
+    /// Generation claimed for this connection's client ID at CONNECT.
+    /// `None` until CONNECT completes (or for manually built sessions).
+    generation: Option<u64>,
     subscription_count: usize,
     keep_alive: u16,
     last_activity: tokio::time::Instant,
@@ -86,6 +89,10 @@ struct QosState {
 pub(crate) struct ParkedSession {
     pub(crate) stream: StdTcpStream,
     pub(crate) client_id: ClientId,
+    /// Client-ID ownership generation claimed at CONNECT. A parked entry
+    /// whose generation is no longer current must be dropped without
+    /// resuming, expiring or cleaning up: a newer connection owns the ID.
+    pub(crate) generation: u64,
     pub(crate) read_buf: BytesMut,
     pub(crate) keepalive_deadline: Option<tokio::time::Instant>,
     pub(crate) clean_session: bool,
@@ -141,6 +148,7 @@ impl Session {
             next_packet_id: 1,
             qos: None,
             clean_session: true,
+            generation: None,
             subscription_count: 0,
             keep_alive: 0,
             last_activity: tokio::time::Instant::now(),
@@ -269,6 +277,7 @@ impl Session {
                 .expect("parked session has a client id"),
             read_buf: BytesMut::new(),
             keepalive_deadline: self.keepalive_deadline,
+            generation: self.generation.unwrap_or(0),
             clean_session: self.clean_session,
             keep_alive: self.keep_alive,
             will_message: self.will_message.take(),
@@ -278,6 +287,9 @@ impl Session {
 
     /// Rebuild a session from a parked connection and re-register its message
     /// queue. The caller then runs it until it disconnects or parks again.
+    /// Returns `None` when the parked entry no longer owns its client ID
+    /// (a newer connection claimed the ID): the stream is dropped without
+    /// registering, so the stale entry cannot evict the newer connection.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resume(
         parked: ParkedSession,
@@ -289,7 +301,14 @@ impl Session {
         message_send_timeout: usize,
         auth_manager: AuthManager,
         shutdown_token: CancellationToken,
-    ) -> Box<Self> {
+    ) -> Option<Box<Self>> {
+        if !state.client_generation_is_current(&parked.client_id, parked.generation) {
+            debug!(
+                "Dropping stale parked session for '{}' (generation {} superseded)",
+                parked.client_id, parked.generation
+            );
+            return None;
+        }
         let subscription_count = state.subscription_count(&parked.client_id);
         let (tx, rx) = mpsc::channel(buffer_size.clamp(16, MAX_PENDING_MESSAGES));
         state
@@ -300,7 +319,7 @@ impl Session {
             .set_nonblocking(true)
             .expect("parked stream is nonblocking");
         let stream = TcpStream::from_std(parked.stream).expect("parked stream is valid");
-        Box::new(Self {
+        Some(Box::new(Self {
             client_id: Some(parked.client_id),
             state,
             router: Router::new(message_send_timeout as u64),
@@ -312,6 +331,7 @@ impl Session {
             next_packet_id: 1,
             qos: None,
             clean_session: parked.clean_session,
+            generation: Some(parked.generation),
             subscription_count,
             keep_alive: parked.keep_alive,
             last_activity: tokio::time::Instant::now(),
@@ -325,7 +345,7 @@ impl Session {
             max_read_buffer_size,
             max_retained_buffer_size,
             max_packet_errors,
-        })
+        }))
     }
 
     /// Build a session with bytes that have already been read from the
@@ -378,10 +398,16 @@ impl Session {
                     client_id, e
                 );
             }
-            if let Some(sender) = &self.message_tx {
-                self.state.unregister_client(client_id, sender).await;
-            }
-            if self.clean_session {
+            // Subscriptions are keyed by client ID, not by session: only
+            // remove them when this session still owns the ID (it removed
+            // its own sender). A parked session has no sender and never
+            // counts as the owner; a merely superseded registration does
+            // not own the newer connection's subscriptions either.
+            let owns_client = match &self.message_tx {
+                Some(sender) => self.state.unregister_client(client_id, sender).await,
+                None => false,
+            };
+            if self.clean_session && owns_client {
                 self.state.remove_client_subscriptions(client_id).await;
             }
 
@@ -407,7 +433,13 @@ impl Session {
                     .unwrap_or_default(),
             };
 
-            if !self.clean_session {
+            // Do not overwrite a newer connection's stored state with this
+            // (superseded) session's state.
+            let still_current = self.generation.is_none_or(|generation| {
+                self.state
+                    .client_generation_is_current(client_id, generation)
+            });
+            if !self.clean_session && still_current {
                 self.state
                     .store_session_state(client_id.clone(), session_state)
                     .await;
@@ -455,7 +487,22 @@ impl Session {
                     self.shrink_read_buffer();
                     return Ok(Some(packet));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // No complete packet is buffered. Count this incomplete
+                    // attempt here (after decode, not after a socket read) so
+                    // a packet that completes on the last allowed read is
+                    // still accepted by the decode at the top of the loop.
+                    self.incomplete_packet_attempts += 1;
+                    if self.incomplete_packet_attempts > self.max_packet_errors {
+                        error!(
+                            "Too many incomplete packet attempts ({}), clearing buffer",
+                            self.incomplete_packet_attempts
+                        );
+                        self.read_buf.clear();
+                        self.incomplete_packet_attempts = 0;
+                        return Err(MqttError::MalformedPacket);
+                    }
+                }
                 Err(e) => {
                     match &e {
                         MqttError::MalformedPacket
@@ -514,21 +561,6 @@ impl Session {
             }
 
             trace!("Read {} bytes, buffer size: {}", n, self.read_buf.len());
-
-            // If the read still did not complete a packet, the next iteration
-            // will decode again; count the read so a client cannot trickle
-            // bytes forever without making progress. A successful decode
-            // resets the counter.
-            self.incomplete_packet_attempts += 1;
-            if self.incomplete_packet_attempts > self.max_packet_errors {
-                error!(
-                    "Too many incomplete packet attempts ({}), clearing buffer",
-                    self.incomplete_packet_attempts
-                );
-                self.read_buf.clear();
-                self.incomplete_packet_attempts = 0;
-                return Err(MqttError::MalformedPacket);
-            }
         }
     }
 
@@ -693,6 +725,11 @@ impl Session {
         } else {
             client_id.clone()
         };
+
+        // Claim ownership of this client ID. Any parked entry for the same
+        // ID now holds a stale generation and will be dropped instead of
+        // resuming over this connection.
+        self.generation = Some(self.state.claim_client_generation(&actual_client_id));
 
         if clean_session {
             self.state
@@ -1581,6 +1618,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         session.message_tx = Some(tx.clone());
         session.message_rx = Some(rx);
+        session.generation = Some(state.claim_client_generation(&client_id));
         state.register_client(client_id.clone(), tx).await;
 
         let parked = Box::new(session).into_parked().await;
@@ -1598,10 +1636,57 @@ mod tests {
             AuthManager::new(),
             CancellationToken::new(),
         )
-        .await;
+        .await
+        .expect("parked session still owns its client ID");
         assert_eq!(resumed.client_id.as_deref(), Some("parked-client"));
         assert!(resumed.clean_session);
         assert_eq!(resumed.keep_alive, 30);
         assert!(state.get_client_sender(&client_id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_of_superseded_session_keeps_newer_subscriptions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (stream, _) = listener.accept().await.unwrap();
+        let _client = client.await.unwrap();
+
+        let state = BrokerState::new();
+        let client_id = "takeover-client".to_string();
+        let mut session = Session::new(
+            stream,
+            state.clone(),
+            1024,
+            10 * 1024 * 1024,
+            1024 * 1024,
+            100,
+            5,
+            AuthManager::new(),
+            CancellationToken::new(),
+        );
+        session.client_id = Some(client_id.clone());
+        session.clean_session = true;
+
+        // Old session registers, then a newer connection with the same ID
+        // registers and subscribes.
+        let (old_tx, _old_rx) = mpsc::channel(16);
+        session.message_tx = Some(old_tx.clone());
+        state.register_client(client_id.clone(), old_tx).await;
+        let (new_tx, _new_rx) = mpsc::channel(16);
+        state.register_client(client_id.clone(), new_tx).await;
+        state
+            .add_subscription("sensors/temp".to_string(), client_id.clone())
+            .await;
+        assert_eq!(state.subscription_count(&client_id), 1);
+
+        // The old clean session ends: it must not remove the newer
+        // connection's subscriptions or registration.
+        session.cleanup().await;
+
+        assert_eq!(state.subscription_count(&client_id), 1);
+        assert!(state.get_client_sender(&client_id).await.is_some());
+        let subscriptions = state.subscriptions.read().await;
+        assert_eq!(subscriptions.find_matching("sensors/temp").len(), 1);
     }
 }
