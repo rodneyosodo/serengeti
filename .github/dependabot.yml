@@ -15,6 +15,11 @@ updates:
     schedule:
       interval: "monthly"
       day: "monday"
+    # bincode 3.0.0 is a placeholder crate whose lib.rs is a compile_error!;
+    # the latest real release is the 2.x line. Ignore >= 3 manually.
+    ignore:
+      - dependency-name: "bincode"
+        versions: [">= 3.0.0"]
     groups:
       cargo-dependency:
         patterns:

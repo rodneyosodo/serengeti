@@ -3,7 +3,6 @@ use crate::protocol::types::{Message, QoS};
 use crate::storage::RetainedStorage;
 use crate::utils::topic_matches;
 use async_trait::async_trait;
-use bincode;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -68,7 +67,7 @@ impl RedbStorage {
 impl RetainedStorage for RedbStorage {
     async fn store_retained(&self, topic: String, message: Arc<Message>) -> Result<(), MqttError> {
         let stored: StoredMessage = (message.as_ref()).into();
-        let serialized = bincode::serialize(&stored)
+        let serialized = bincode::serde::encode_to_vec(&stored, bincode::config::standard())
             .map_err(|e| MqttError::ConfigError(format!("Failed to serialize message: {}", e)))?;
 
         let db = Arc::clone(&self.db);
@@ -117,8 +116,12 @@ impl RetainedStorage for RedbStorage {
                 .map_err(|e| MqttError::ConfigError(format!("Failed to get: {}", e)))?
             {
                 Some(value) => {
-                    let stored: StoredMessage =
-                        bincode::deserialize::<StoredMessage>(&value.value()).map_err(|e| {
+                    let (stored, _): (StoredMessage, usize) =
+                        bincode::serde::decode_from_slice::<StoredMessage, _>(
+                            &value.value(),
+                            bincode::config::standard(),
+                        )
+                        .map_err(|e| {
                             MqttError::ConfigError(format!("Failed to deserialize message: {}", e))
                         })?;
                     let message: Arc<Message> = stored.into();
@@ -187,7 +190,11 @@ impl RetainedStorage for RedbStorage {
                 let value_bytes = value_accessor.value();
 
                 if topic_matches(&topic, &pattern) {
-                    let stored: StoredMessage = bincode::deserialize::<StoredMessage>(&value_bytes)
+                    let (stored, _): (StoredMessage, usize) =
+                        bincode::serde::decode_from_slice::<StoredMessage, _>(
+                            &value_bytes,
+                            bincode::config::standard(),
+                        )
                         .map_err(|e| {
                             MqttError::ConfigError(format!("Failed to deserialize message: {}", e))
                         })?;
