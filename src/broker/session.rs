@@ -476,6 +476,12 @@ impl Session {
     }
 
     async fn read_packet(&mut self) -> Result<Option<Packet>, MqttError> {
+        // Count only reads that leave no complete packet behind. This
+        // flag is local to one call: when the caller's `select!` drops and
+        // recreates this future (e.g. fan-out delivery wins the select),
+        // the decode at the top runs again on an unchanged buffer and
+        // must not be counted as another incomplete attempt.
+        let mut read_since_last_decode = false;
         loop {
             // Always drain a complete packet that is already buffered before
             // reading from the socket. The previous implementation read first,
@@ -488,19 +494,23 @@ impl Session {
                     return Ok(Some(packet));
                 }
                 Ok(None) => {
-                    // No complete packet is buffered. Count this incomplete
-                    // attempt here (after decode, not after a socket read) so
-                    // a packet that completes on the last allowed read is
-                    // still accepted by the decode at the top of the loop.
-                    self.incomplete_packet_attempts += 1;
-                    if self.incomplete_packet_attempts > self.max_packet_errors {
-                        error!(
-                            "Too many incomplete packet attempts ({}), clearing buffer",
-                            self.incomplete_packet_attempts
-                        );
-                        self.read_buf.clear();
-                        self.incomplete_packet_attempts = 0;
-                        return Err(MqttError::MalformedPacket);
+                    // Count this attempt only if a read since the previous
+                    // decode still left no complete packet. Checking here
+                    // (after decode) means a packet that completed on that
+                    // read is accepted above instead of being rejected by
+                    // a cap counted before decoding it.
+                    if read_since_last_decode {
+                        read_since_last_decode = false;
+                        self.incomplete_packet_attempts += 1;
+                        if self.incomplete_packet_attempts > self.max_packet_errors {
+                            error!(
+                                "Too many incomplete packet attempts ({}), clearing buffer",
+                                self.incomplete_packet_attempts
+                            );
+                            self.read_buf.clear();
+                            self.incomplete_packet_attempts = 0;
+                            return Err(MqttError::MalformedPacket);
+                        }
                     }
                 }
                 Err(e) => {
@@ -555,6 +565,7 @@ impl Session {
             if n == 0 {
                 return Ok(None);
             }
+            read_since_last_decode = true;
 
             if self.read_buf.len() == cap_before && cap_before < READ_IO_BUFFER_TARGET {
                 self.read_buf.reserve(cap_before.max(64));
