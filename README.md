@@ -45,7 +45,7 @@ cargo run --example generate-man-page -- man/serengeti.1
 
 ## Benchmarks
 
-Serengeti is benchmarked with [`benchmark/compare.sh`](./benchmark/compare.sh) and the dependency-free MQTT 3.1.1 load generator in [`examples/loadgen.rs`](./examples/loadgen.rs). Every broker runs in a Docker container on the same 16-vCPU AMD Ryzen 7 5700U host, with an in-memory backend and authentication disabled. Throughput is QoS 0 fan-out with 64-byte payloads and 50,000 published messages per run (median of 3 runs). Memory is the broker process `VmRSS`: idle is measured after 1,000 connected clients, and retained memory is the RSS increase after storing 20,000 retained messages.
+Serengeti is benchmarked with [`benchmark/compare.sh`](./benchmark/compare.sh) and the dependency-free MQTT 3.1.1 load generator in [`examples/loadgen.rs`](./examples/loadgen.rs). Every broker runs in a Docker container on the same 16-vCPU AMD Ryzen 7 5700U host, with an in-memory backend and authentication disabled. Throughput is QoS 0 fan-out with 64-byte payloads and 50,000 published messages per run (median of 3 runs). Memory is the broker process `VmRSS`: idle is measured after 1,000 connected clients, and retained memory is the RSS increase after storing 20,000 retained messages. The `KiB/conn` column is the increase in `VmRSS` over the pre-connection baseline divided by the 1,000 connections — not total idle RSS divided by connections — and the retained column is measured against a baseline taken after clearing any `bench/retained/*` messages left by a previous run.
 
 | Broker    |  1 pub → 10 sub |  4 pub → 10 sub | Connections/s | Idle RSS @ 1k conns | KiB/conn | Retained RSS delta @ 20k |
 | --------- | --------------: | --------------: | ------------: | ------------------: | -------: | -----------------------: |
@@ -65,7 +65,7 @@ Run the comparison yourself against any set of running brokers:
 
 ```bash
 cargo build --release --example loadgen
-./benchmark/compare.sh serengeti:5100 mosquitto:5104
+MESSAGES=50000 ./benchmark/compare.sh serengeti:5100 mosquitto:5104
 ```
 
 See [`benchmark/README.md`](./benchmark/README.md) for container targets and tunables.

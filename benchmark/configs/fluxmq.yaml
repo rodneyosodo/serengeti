@@ -27,7 +27,9 @@ server:
 
 broker:
   max_message_size: 1048576
-  max_retained_messages: 10000
+  # Must be >= RETAINED_MESSAGES (default 20000 in compare.sh), otherwise
+  # the retained-memory test stores fewer messages than it publishes.
+  max_retained_messages: 20000
   retry_interval: "20s"
   max_retries: 0
 

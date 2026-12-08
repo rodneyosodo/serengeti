@@ -115,31 +115,75 @@ for target in "$@"; do
   fi
 
   echo "== $name (port $port) =="
-  base=$(rss_for "$name" "$container" || echo 0)
 
-  # Idle connection memory. The load generator holds every connection open
-  # for `hold-seconds`; sample after they are all established.
-  mem_args=(idle --port "$port" --count "$CONNECTIONS" --hold-seconds 5)
+  # RSS samples must be real readings. Substituting 0 for a failed sample
+  # would silently corrupt every delta derived from it, so an unavailable
+  # reading is kept empty and the affected metric is reported as n/a.
+  base=$(rss_for "$name" "$container") || base=""
+  [[ $base =~ ^[0-9]+$ ]] || base=""
+
+  # Idle connection memory. The load generator writes --ready-file once
+  # every requested client is connected and then holds them open; sample
+  # only after that signal, and reject the measurement if setup fails.
+  ready_file="$RESULTS_DIR/${name}-idle.ready"
+  rm -f "$ready_file"
+  mem_args=(idle --port "$port" --count "$CONNECTIONS" --hold-seconds 15 \
+    --ready-file "$ready_file")
   if [[ -n "$SUBSCRIBE" ]]; then
     mem_args+=(--subscribe "$SUBSCRIBE")
   fi
   "$LOADGEN" "${mem_args[@]}" >"$RESULTS_DIR/${name}-idle.txt" 2>&1 &
   idle_pid=$!
-  sleep 3
-  idle=$(rss_for "$name" "$container" || echo 0)
-  wait "$idle_pid" || true
+  idle=""
+  for _ in $(seq 1 600); do
+    if [[ -f "$ready_file" ]]; then
+      sleep 1 # let the broker finish parking the last connections
+      idle=$(rss_for "$name" "$container") || idle=""
+      break
+    fi
+    kill -0 "$idle_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if ! wait "$idle_pid"; then
+    echo "warning: idle loadgen for $name failed; idle RSS unavailable" >&2
+    idle=""
+  fi
+  [[ $idle =~ ^[0-9]+$ ]] || idle=""
 
   # Retained-message memory: measure the RSS delta caused by storing a fixed
   # number of retained messages. Delta cancels out container/runtime baseline.
-  sleep 1
-  ret_base=$(rss_for "$name" "$container" || echo 0)
-  "$LOADGEN" retained --port "$port" --count "$RETAINED_MESSAGES" \
-    --payload "$RETAINED_PAYLOAD" --settle-seconds 3 >"$RESULTS_DIR/${name}-retained.txt" 2>&1 &
-  ret_pid=$!
-  sleep 2
-  ret_after=$(rss_for "$name" "$container" || echo 0)
-  wait "$ret_pid" || true
-  ret_delta=$((ret_after - ret_base))
+  if [[ "$name" == *flux* && "$RETAINED_MESSAGES" -gt 20000 ]]; then
+    echo "warning: $name is capped at 20000 retained messages in benchmark/configs/fluxmq.yaml but RETAINED_MESSAGES=$RETAINED_MESSAGES" >&2
+  fi
+  ret_delta="n/a"
+  # Remove any retained workload left by a previous run and let the broker
+  # apply the deletes before sampling the baseline; otherwise replacing the
+  # same topics measures ~0 instead of the cost of adding them.
+  if "$LOADGEN" clear-retained --port "$port" --count "$RETAINED_MESSAGES" \
+      >"$RESULTS_DIR/${name}-clear-retained.txt" 2>&1; then
+    ret_base=$(rss_for "$name" "$container") || ret_base=""
+    if [[ $ret_base =~ ^[0-9]+$ ]]; then
+      # Foreground: the loadgen publishes and settles (settle-seconds)
+      # before exiting, so the after-sample sees the complete workload.
+      # Its failure is not suppressed; it makes the metric unavailable.
+      if "$LOADGEN" retained --port "$port" --count "$RETAINED_MESSAGES" \
+          --payload "$RETAINED_PAYLOAD" --settle-seconds 3 \
+          >"$RESULTS_DIR/${name}-retained.txt" 2>&1; then
+        ret_after=$(rss_for "$name" "$container") || ret_after=""
+        if [[ $ret_after =~ ^[0-9]+$ ]]; then
+          ret_delta=$((ret_after - ret_base))
+        else
+          echo "warning: retained RSS after-sample unavailable for $name" >&2
+        fi
+      else
+        echo "warning: retained loadgen failed for $name; retained delta unavailable" >&2
+      fi
+    else
+      echo "warning: retained RSS baseline unavailable for $name" >&2
+    fi
+  else
+    echo "warning: clearing retained namespace failed for $name; retained delta unavailable" >&2
+  fi
 
   # Publish throughput: 1 publisher -> 10 subscribers, then 4 -> 10.
   t1=()
@@ -162,8 +206,16 @@ for target in "$@"; do
   echo "$name connections $conn_out" >>"$RAW"
   conn=$(awk '{for (i = 1; i <= NF; i++) if ($i ~ /^conn_per_sec=/) {sub("conn_per_sec=", "", $i); print $i}}' <<<"$conn_out")
 
-  per_conn=$(awk -v after="$idle" -v before="$base" -v n="$CONNECTIONS" \
-    'BEGIN {printf "%.2f", (after - before) / n}')
+  # KiB/conn is the RSS *increase over baseline* per connection, not the
+  # total idle RSS divided by the connection count.
+  if [[ -n "$base" && -n "$idle" ]]; then
+    per_conn=$(awk -v after="$idle" -v before="$base" -v n="$CONNECTIONS" \
+      'BEGIN {printf "%.2f", (after - before) / n}')
+  else
+    per_conn="n/a"
+    base=${base:-n/a}
+    idle=${idle:-n/a}
+  fi
 
   NAMES+=("$name")
   PORTS+=("$port")
