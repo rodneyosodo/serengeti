@@ -3,6 +3,7 @@ use crate::broker::session::{ParkedSession, RunOutcome, Session, will_from_packe
 use crate::broker::state::BrokerState;
 use crate::protocol::packet::{Packet, validate_client_id};
 use bytes::BytesMut;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream as StdTcpStream;
 use std::sync::{Arc, Mutex};
@@ -140,56 +141,88 @@ impl ParkingLot {
     }
 }
 
-/// Number of parked entries probed before yielding to the runtime, so a
-/// large sweep cannot starve incoming notifications or other tasks.
+/// Bounds on work done per parking-loop iteration. Incoming items and
+/// parked probes are processed in bounded batches, and a sweep runs
+/// whenever it is due at an iteration boundary — so sustained connection
+/// churn cannot starve idle probes, and a large sweep cannot starve
+/// incoming notifications (both revisit the wait below promptly).
 const PARK_BATCH: usize = 64;
+const PARK_SWEEP_BATCH: usize = 256;
+const PARK_SWEEP_MS: u64 = 5;
 
 async fn parking_loop(config: ParkingConfig) {
-    let mut parked: Vec<Parked> = Vec::new();
-    let mut next: Vec<Parked> = Vec::new();
-
-    let mut ticker = tokio::time::interval(Duration::from_millis(5));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut parked: VecDeque<Parked> = VecDeque::new();
+    let mut pending: VecDeque<Incoming> = VecDeque::new();
+    let mut next_sweep = tokio::time::Instant::now() + Duration::from_millis(PARK_SWEEP_MS);
 
     loop {
+        if config.shutdown_token.is_cancelled() {
+            // Broker shutdown suppresses wills, matching active sessions.
+            parked.clear();
+            break;
+        }
+
+        // Bounded batch of newly arrived connections/sessions.
+        if pending.is_empty() {
+            let mut drained = Vec::new();
+            config.incoming.drain_into(&mut drained);
+            pending.extend(drained);
+        }
+        let mut processed = 0;
+        while processed < PARK_BATCH {
+            let Some(item) = pending.pop_front() else {
+                break;
+            };
+            processed += 1;
+            match item {
+                Incoming::Raw { stream } => {
+                    let entry = Parked::Handshake {
+                        stream,
+                        read_buf: BytesMut::new(),
+                        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+                    };
+                    dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
+                }
+                Incoming::Idle(session) => parked.push_back(Parked::Idle(session)),
+            }
+        }
+        if !pending.is_empty() {
+            // More incoming work is queued: yield to the runtime, then
+            // loop around (the sweep-due check below still runs first).
+            tokio::task::yield_now().await;
+            continue;
+        }
+
+        // Bounded sweep if due. Checked on every iteration, including
+        // incoming-heavy ones, so ticker work cannot be starved by churn.
+        if tokio::time::Instant::now() >= next_sweep {
+            next_sweep = tokio::time::Instant::now() + Duration::from_millis(PARK_SWEEP_MS);
+            for _ in 0..PARK_SWEEP_BATCH {
+                let Some(entry) = parked.pop_front() else {
+                    break;
+                };
+                dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
+            }
+            if !parked.is_empty() {
+                // Sweep rotated through a full batch; make the next batch
+                // due promptly instead of waiting a whole interval.
+                next_sweep = tokio::time::Instant::now();
+            }
+        }
+
+        if !pending.is_empty() {
+            continue;
+        }
+        // Nothing to do: wait for new incoming work, shutdown, or the
+        // next sweep deadline (at most PARK_SWEEP_MS away).
         tokio::select! {
             biased;
             _ = config.shutdown_token.cancelled() => {
-                // Broker shutdown suppresses wills, matching active sessions.
                 parked.clear();
                 break;
             }
-            _ = config.incoming.notified() => {
-                let mut incoming = Vec::new();
-                config.incoming.drain_into(&mut incoming);
-                for (index, item) in incoming.into_iter().enumerate() {
-                    if index > 0 && index % PARK_BATCH == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                    match item {
-                        Incoming::Raw { stream } => {
-                            let entry = Parked::Handshake {
-                                stream,
-                                read_buf: BytesMut::new(),
-                                deadline: tokio::time::Instant::now()
-                                    + Duration::from_secs(10),
-                            };
-                            dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
-                        }
-                        Incoming::Idle(session) => parked.push(Parked::Idle(session)),
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                next.clear();
-                for (index, entry) in parked.drain(..).enumerate() {
-                    if index > 0 && index % PARK_BATCH == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                    dispatch_probe(probe_parked(entry, &config), &config, &mut next);
-                }
-                std::mem::swap(&mut parked, &mut next);
-            }
+            _ = config.incoming.notified() => {}
+            _ = tokio::time::sleep_until(next_sweep) => {}
         }
     }
 }
@@ -272,11 +305,26 @@ fn probe_parked(entry: Parked, config: &ParkingConfig) -> ProbeOutcome {
                         will,
                     }),
                     Ok(Some(_)) => ProbeOutcome::Drop,
-                    Ok(None) => ProbeOutcome::Stay(Parked::Handshake {
-                        stream,
-                        read_buf,
-                        deadline,
-                    }),
+                    Ok(None) => {
+                        // Incomplete CONNECT: bound retained bytes by the
+                        // configured limit, and reject as soon as the
+                        // declared frame size exceeds it. (A complete
+                        // CONNECT above is accepted regardless of any
+                        // pipelined bytes after it; those are subject to
+                        // the session read limit once promoted.)
+                        let oversized = crate::protocol::packet::frame_remaining_length(&read_buf)
+                            .is_some_and(|remaining| remaining > config.max_read_buffer_size)
+                            || read_buf.len() > config.max_read_buffer_size;
+                        if oversized {
+                            ProbeOutcome::Drop
+                        } else {
+                            ProbeOutcome::Stay(Parked::Handshake {
+                                stream,
+                                read_buf,
+                                deadline,
+                            })
+                        }
+                    }
                     Err(_) => ProbeOutcome::Drop,
                 },
             }
@@ -290,16 +338,21 @@ fn probe_parked(entry: Parked, config: &ParkingConfig) -> ProbeOutcome {
             {
                 return ProbeOutcome::Drop;
             }
-            if session
-                .keepalive_deadline
-                .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
-            {
-                return ProbeOutcome::Expire(session);
-            }
+            // Read before the deadline check: bytes already waiting (e.g. a
+            // PINGREQ sent just before the deadline) promote the session,
+            // which refreshes activity, instead of expiring a live client
+            // whose probe was merely delayed by connection churn.
             match read_available(&mut session.stream, &mut session.read_buf, &mut scratch) {
                 Ok(0) => ProbeOutcome::Expire(session),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    ProbeOutcome::Stay(Parked::Idle(session))
+                    let expired = session
+                        .keepalive_deadline
+                        .is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+                    if expired {
+                        ProbeOutcome::Expire(session)
+                    } else {
+                        ProbeOutcome::Stay(Parked::Idle(session))
+                    }
                 }
                 Err(_) => ProbeOutcome::Expire(session),
                 Ok(_) => ProbeOutcome::PromoteIdle(session),
@@ -308,9 +361,9 @@ fn probe_parked(entry: Parked, config: &ParkingConfig) -> ProbeOutcome {
     }
 }
 
-fn dispatch_probe(outcome: ProbeOutcome, config: &ParkingConfig, parked: &mut Vec<Parked>) {
+fn dispatch_probe(outcome: ProbeOutcome, config: &ParkingConfig, parked: &mut VecDeque<Parked>) {
     match outcome {
-        ProbeOutcome::Stay(entry) => parked.push(entry),
+        ProbeOutcome::Stay(entry) => parked.push_back(entry),
         ProbeOutcome::Handshake(ready) => spawn_handshake(ready, config.clone()),
         ProbeOutcome::PromoteIdle(session) => promote_idle(session, config.clone()),
         ProbeOutcome::Expire(session) => expire(session, config.clone(), false),
@@ -374,9 +427,17 @@ async fn handshake(
         client_id
     };
 
+    // Finish will validation before claiming ownership: the packet decoder
+    // validates will-topic bytes, but `will_from_packet` revalidates the
+    // lossy UTF-8 text, whose length can exceed the limit here. A CONNECT
+    // rejected at this point must not supersede a live parked connection.
+    if will_from_packet(will.clone()).is_err() {
+        return None;
+    }
+
     // Claim ownership of this client ID: any parked entry for the same ID
     // now holds a stale generation and will be dropped on its next probe.
-    let generation = config.state.claim_client_generation(&client_id);
+    let generation = config.state.claim_client_generation(&client_id).await;
 
     // A persistent session with in-flight messages needs the full CONNECT
     // path so it can resend them. Re-encode CONNECT and prepend any bytes the
@@ -393,7 +454,7 @@ async fn handshake(
         }
         .encode(&mut raw);
         raw.extend_from_slice(&read_buf);
-        promote_raw(stream, raw, config.clone());
+        promote_raw(stream, raw, generation, config.clone());
         return None;
     }
 
@@ -404,11 +465,17 @@ async fn handshake(
 
     let mut existing_subscriptions = config.state.subscription_count(&client_id);
     if clean_session && existing_subscriptions > 0 {
-        config.state.remove_client_subscriptions(&client_id).await;
+        config
+            .state
+            .remove_client_subscriptions_if_current(&client_id, generation)
+            .await;
         existing_subscriptions = 0;
     }
 
     if send_connack(&mut stream, 0).is_err() {
+        config
+            .state
+            .release_client_generation(&client_id, generation);
         return None;
     }
 
@@ -482,7 +549,7 @@ fn promote_idle(parked: ParkedSession, config: ParkingConfig) {
     });
 }
 
-fn promote_raw(stream: StdTcpStream, read_buf: BytesMut, config: ParkingConfig) {
+fn promote_raw(stream: StdTcpStream, read_buf: BytesMut, generation: u64, config: ParkingConfig) {
     config.task_tracker.spawn(async move {
         let _ = stream.set_nonblocking(true);
         let stream = match TcpStream::from_std(stream) {
@@ -495,6 +562,7 @@ fn promote_raw(stream: StdTcpStream, read_buf: BytesMut, config: ParkingConfig) 
         let session = Session::from_raw(
             stream,
             read_buf,
+            generation,
             config.state.clone(),
             config.buffer_size,
             config.max_read_buffer_size,
@@ -540,17 +608,27 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
         if !parked.clean_session {
             let state = config.state.clone();
             let client_id = parked.client_id;
+            let generation = parked.generation;
             config.task_tracker.spawn(async move {
+                // Conditional commit: if a newer connection claimed the ID
+                // after the advisory check above, this empty snapshot must
+                // not overwrite its state.
                 state
-                    .store_session_state(
-                        client_id,
+                    .store_session_state_if_current(
+                        client_id.clone(),
+                        Some(generation),
                         crate::broker::state::SessionState {
                             clean_session: false,
                             in_flight_messages: Default::default(),
                         },
                     )
                     .await;
+                state.release_client_generation(&client_id, generation);
             });
+        } else {
+            config
+                .state
+                .release_client_generation(&parked.client_id, parked.generation);
         }
         return;
     }

@@ -82,6 +82,10 @@ impl Broker {
         info!("MQTT Broker listening on {}", addr);
 
         let task_tracker = TaskTracker::new();
+        // The parking loop runs on a child token so an accept-loop failure
+        // can stop it (and join it) before `run` returns, instead of
+        // detaching it to outlive this call.
+        let parking_token = shutdown_token.child_token();
         let parking = ParkingLot::new(
             self.state.clone(),
             buffer_size,
@@ -90,19 +94,20 @@ impl Broker {
             max_packet_errors,
             message_send_timeout,
             self.auth_manager.clone(),
-            shutdown_token.clone(),
+            parking_token.clone(),
             task_tracker.clone(),
         );
         let park_tx = parking.sender();
 
-        tokio::select! {
-            result = self.accept_loop(&listener, shutdown_token.clone(), park_tx) => {
-                result?;
-            }
+        let accept_result = tokio::select! {
+            result = self.accept_loop(&listener, shutdown_token.clone(), park_tx) => result,
             _ = shutdown_token.cancelled() => {
                 info!("Shutdown signal received, stopping accept loop");
+                Ok(())
             }
-        }
+        };
+
+        parking_token.cancel();
 
         // Wait for the parking loop first: it can spawn tracked work
         // (handshakes, promotions, expiry cleanup). Closing/waiting the
@@ -113,6 +118,8 @@ impl Broker {
 
         info!("Waiting for all active sessions to complete...");
         task_tracker.wait().await;
+
+        accept_result?;
 
         info!("All sessions completed");
         Ok(())

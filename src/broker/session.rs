@@ -302,18 +302,25 @@ impl Session {
         auth_manager: AuthManager,
         shutdown_token: CancellationToken,
     ) -> Option<Box<Self>> {
-        if !state.client_generation_is_current(&parked.client_id, parked.generation) {
+        let subscription_count = state.subscription_count(&parked.client_id);
+        let (tx, rx) = mpsc::channel(buffer_size.clamp(16, MAX_PENDING_MESSAGES));
+        // Generation check and sender registration are one atomic step
+        // under the ownership lock; a stale parked entry fails here even
+        // if it was superseded after any earlier check.
+        if !state
+            .register_client_with_generation(
+                parked.client_id.clone(),
+                tx.clone(),
+                parked.generation,
+            )
+            .await
+        {
             debug!(
                 "Dropping stale parked session for '{}' (generation {} superseded)",
                 parked.client_id, parked.generation
             );
             return None;
         }
-        let subscription_count = state.subscription_count(&parked.client_id);
-        let (tx, rx) = mpsc::channel(buffer_size.clamp(16, MAX_PENDING_MESSAGES));
-        state
-            .register_client(parked.client_id.clone(), tx.clone())
-            .await;
         parked
             .stream
             .set_nonblocking(true)
@@ -355,6 +362,7 @@ impl Session {
     pub(crate) fn from_raw(
         stream: TcpStream,
         read_buf: BytesMut,
+        claimed_generation: u64,
         state: BrokerState,
         buffer_size: usize,
         max_read_buffer_size: usize,
@@ -376,6 +384,9 @@ impl Session {
             shutdown_token,
         );
         session.read_buf = read_buf;
+        // Generation already claimed by the parking handshake for this
+        // CONNECT; handle_connect validates it instead of claiming again.
+        session.generation = Some(claimed_generation);
         Box::new(session)
     }
 
@@ -399,16 +410,28 @@ impl Session {
                 );
             }
             // Subscriptions are keyed by client ID, not by session: only
-            // remove them when this session still owns the ID (it removed
-            // its own sender). A parked session has no sender and never
-            // counts as the owner; a merely superseded registration does
-            // not own the newer connection's subscriptions either.
+            // remove them when this session still owns the ID. The
+            // generation-conditional removal revalidates ownership under
+            // the subscriptions lock at mutation time, so a takeover that
+            // registered after `unregister_client` above cannot lose its
+            // subscriptions to this cleanup. Sessions without a generation
+            // (manually built) fall back to the sender-ownership check.
             let owns_client = match &self.message_tx {
                 Some(sender) => self.state.unregister_client(client_id, sender).await,
                 None => false,
             };
-            if self.clean_session && owns_client {
-                self.state.remove_client_subscriptions(client_id).await;
+            if self.clean_session {
+                match self.generation {
+                    Some(generation) => {
+                        self.state
+                            .remove_client_subscriptions_if_current(client_id, generation)
+                            .await;
+                    }
+                    None if owns_client => {
+                        self.state.remove_client_subscriptions(client_id).await;
+                    }
+                    None => {}
+                }
             }
 
             let session_state = SessionState {
@@ -433,16 +456,22 @@ impl Session {
                     .unwrap_or_default(),
             };
 
-            // Do not overwrite a newer connection's stored state with this
-            // (superseded) session's state.
-            let still_current = self.generation.is_none_or(|generation| {
+            // Commit persistent state only if this session is still the
+            // current generation owner at commit time (atomic check inside
+            // `store_session_state_if_current`); a stale snapshot must not
+            // overwrite a newer connection's in-flight state.
+            if !self.clean_session {
                 self.state
-                    .client_generation_is_current(client_id, generation)
-            });
-            if !self.clean_session && still_current {
-                self.state
-                    .store_session_state(client_id.clone(), session_state)
+                    .store_session_state_if_current(
+                        client_id.clone(),
+                        self.generation,
+                        session_state,
+                    )
                     .await;
+            }
+
+            if let Some(generation) = self.generation {
+                self.state.release_client_generation(client_id, generation);
             }
 
             debug!("Unregistered client: {}", client_id);
@@ -483,6 +512,22 @@ impl Session {
         // must not be counted as another incomplete attempt.
         let mut read_since_last_decode = false;
         loop {
+            // Reject an oversized frame by its declared length before
+            // decoding it, even when the whole frame is already buffered
+            // (e.g. carried in from a parked session). The check is
+            // per-frame: several in-limit packets in one read still pass.
+            if let Some(remaining) = crate::protocol::packet::frame_remaining_length(&self.read_buf)
+                && remaining > self.max_read_buffer_size
+            {
+                error!(
+                    "Frame remaining length {} exceeded {} bytes, clearing buffer",
+                    remaining, self.max_read_buffer_size
+                );
+                self.read_buf.clear();
+                self.incomplete_packet_attempts = 0;
+                return Err(MqttError::MalformedPacket);
+            }
+
             // Always drain a complete packet that is already buffered before
             // reading from the socket. The previous implementation read first,
             // so a fast publisher could keep appending data that had not been
@@ -723,6 +768,29 @@ impl Session {
             ));
         }
 
+        let actual_client_id = if client_id.is_empty() {
+            Uuid::now_v7().to_string()
+        } else {
+            client_id.clone()
+        };
+
+        // Raw promotion (persistent session) arrives with the generation
+        // the parking handshake already claimed for this CONNECT. If it is
+        // no longer current, abort before setting up the will so this
+        // stale connection cannot publish it or disturb the newer owner;
+        // do not claim the ID again. Fresh connections claim below.
+        if let Some(generation) = self.generation
+            && !self
+                .state
+                .client_generation_is_current(&actual_client_id, generation)
+        {
+            warn!(
+                "CONNECT for '{}' superseded before it could register; dropping",
+                actual_client_id
+            );
+            return Err(MqttError::MalformedPacket);
+        }
+
         self.username = username;
         self.setup_will(will)?;
         self.clean_session = clean_session;
@@ -730,20 +798,21 @@ impl Session {
         self.last_activity = tokio::time::Instant::now();
         self.update_keepalive_deadline();
 
-        let actual_client_id = if client_id.is_empty() {
-            Uuid::now_v7().to_string()
-        } else {
-            client_id.clone()
+        let generation = match self.generation {
+            Some(generation) => generation,
+            None => {
+                // Claim ownership of this client ID. Any parked entry for
+                // the same ID now holds a stale generation and will be
+                // dropped instead of resuming over this connection.
+                let generation = self.state.claim_client_generation(&actual_client_id).await;
+                self.generation = Some(generation);
+                generation
+            }
         };
-
-        // Claim ownership of this client ID. Any parked entry for the same
-        // ID now holds a stale generation and will be dropped instead of
-        // resuming over this connection.
-        self.generation = Some(self.state.claim_client_generation(&actual_client_id));
 
         if clean_session {
             self.state
-                .remove_client_subscriptions(&actual_client_id)
+                .remove_client_subscriptions_if_current(&actual_client_id, generation)
                 .await;
         }
         self.subscription_count = self.state.subscription_count(&actual_client_id);
@@ -751,9 +820,17 @@ impl Session {
         let (tx, rx) = mpsc::channel(self.buffer_size.clamp(16, MAX_PENDING_MESSAGES));
         self.message_tx = Some(tx.clone());
         self.message_rx = Some(rx);
-        self.state
-            .register_client(actual_client_id.clone(), tx)
-            .await;
+        if !self
+            .state
+            .register_client_with_generation(actual_client_id.clone(), tx, generation)
+            .await
+        {
+            warn!(
+                "CONNECT for '{}' superseded during registration; dropping",
+                actual_client_id
+            );
+            return Err(MqttError::MalformedPacket);
+        }
         self.client_id = Some(actual_client_id.clone());
 
         if !clean_session
@@ -960,11 +1037,34 @@ impl Session {
                 continue;
             }
 
-            if self
-                .state
-                .add_subscription(topic.clone(), client_id.clone())
-                .await
-            {
+            // A superseded session must not mutate shared subscription
+            // state for a client ID a newer connection now owns. The
+            // conditional add revalidates generation under the trie lock.
+            let added = match self.generation {
+                Some(generation) => {
+                    self.state
+                        .add_subscription_if_current(topic.clone(), client_id.clone(), generation)
+                        .await
+                }
+                None => {
+                    self.state
+                        .add_subscription(topic.clone(), client_id.clone())
+                        .await
+                }
+            };
+            if self.generation.is_some_and(|generation| {
+                !self
+                    .state
+                    .client_generation_is_current(&client_id, generation)
+            }) {
+                warn!(
+                    "Rejecting SUBSCRIBE from superseded session for '{}'",
+                    client_id
+                );
+                return_codes.put_u8(128);
+                continue;
+            }
+            if added {
                 self.subscription_count += 1;
             }
             self.send_retained_messages(topic).await;
@@ -1042,7 +1142,17 @@ impl Session {
 
         if let Some(client_id) = &self.client_id {
             for topic in topics {
-                if self.state.remove_subscription(&topic, client_id).await {
+                // Superseded sessions must not remove the newer owner's
+                // subscriptions (conditional removal revalidates under lock).
+                let removed = match self.generation {
+                    Some(generation) => {
+                        self.state
+                            .remove_subscription_if_current(&topic, client_id, generation)
+                            .await
+                    }
+                    None => self.state.remove_subscription(&topic, client_id).await,
+                };
+                if removed {
                     self.subscription_count = self.subscription_count.saturating_sub(1);
                 }
             }
@@ -1097,7 +1207,10 @@ impl Session {
         message_rx: &mut Option<mpsc::Receiver<Arc<Message>>>,
     ) -> Result<(), MqttError> {
         self.write_buf.clear();
-        self.queue_message(first).await?;
+        if let Err(e) = self.queue_message(first).await {
+            self.flush_write_buf().await;
+            return Err(e);
+        }
 
         // Coalesce everything already waiting in the queue into a single
         // socket write. Under fan-out this turns N small `write` syscalls per
@@ -1108,7 +1221,14 @@ impl Session {
                     break;
                 }
                 match rx.try_recv() {
-                    Ok(message) => self.queue_message(message).await?,
+                    Ok(message) => {
+                        if let Err(e) = self.queue_message(message).await {
+                            // Flush the successfully encoded prefix before
+                            // failing, rather than dropping those messages.
+                            self.flush_write_buf().await;
+                            return Err(e);
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -1122,6 +1242,25 @@ impl Session {
         self.write_buf.clear();
         self.shrink_write_buffer();
         Ok(())
+    }
+
+    /// Best-effort write of whatever is already encoded in `write_buf`
+    /// (used when queueing a later batch message fails).
+    async fn flush_write_buf(&mut self) {
+        if self.write_buf.is_empty() {
+            return;
+        }
+        if let Err(e) = self
+            .stream
+            .as_mut()
+            .expect("active session has a stream")
+            .write_all(&self.write_buf)
+            .await
+        {
+            warn!("Failed to flush encoded prefix: {}", e);
+        }
+        self.write_buf.clear();
+        self.shrink_write_buffer();
     }
 
     /// Encode one outgoing PUBLISH into `write_buf`, updating in-flight state
@@ -1628,7 +1767,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         session.message_tx = Some(tx.clone());
         session.message_rx = Some(rx);
-        session.generation = Some(state.claim_client_generation(&client_id));
+        session.generation = Some(state.claim_client_generation(&client_id).await);
         state.register_client(client_id.clone(), tx).await;
 
         let parked = Box::new(session).into_parked().await;

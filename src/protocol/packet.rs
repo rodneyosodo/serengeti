@@ -286,6 +286,21 @@ impl Packet {
     }
 }
 
+/// Declared remaining length of the first frame in `buf`, if its fixed
+/// header is complete. Returns `usize::MAX` for an invalid variable-length
+/// encoding so callers treating it as oversized reject the frame.
+/// Lets callers enforce a per-frame size limit before decoding a body
+/// that has already been fully buffered.
+pub(crate) fn frame_remaining_length(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 2 {
+        return None;
+    }
+    match decode_remaining_length(&buf[1..]) {
+        Ok((remaining, _)) => remaining,
+        Err(_) => Some(usize::MAX),
+    }
+}
+
 fn encode_remaining_length(buf: &mut BytesMut, mut length: usize) {
     loop {
         let mut byte = (length % 128) as u8;
@@ -1198,6 +1213,23 @@ mod tests {
             Packet::decode(&mut buf),
             Err(MqttError::MalformedPacket)
         ));
+    }
+
+    #[test]
+    fn test_frame_remaining_length() {
+        // Incomplete headers.
+        assert_eq!(frame_remaining_length(&[]), None);
+        assert_eq!(frame_remaining_length(&[0x30]), None);
+        assert_eq!(frame_remaining_length(&[0x30, 0x80]), None);
+        // Complete headers.
+        assert_eq!(frame_remaining_length(&[0x30, 0x00]), Some(0));
+        assert_eq!(frame_remaining_length(&[0x30, 0x7F, 0x00]), Some(127));
+        assert_eq!(frame_remaining_length(&[0x30, 0x80, 0x01]), Some(128));
+        // Invalid variable-length encoding (continuation past 4 bytes).
+        assert_eq!(
+            frame_remaining_length(&[0x30, 0x80, 0x80, 0x80, 0x80]),
+            Some(usize::MAX)
+        );
     }
 
     #[test]
