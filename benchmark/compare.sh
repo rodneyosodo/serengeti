@@ -44,13 +44,13 @@ if [[ ! -x "$LOADGEN" ]]; then
 fi
 
 if [[ $# -eq 0 ]]; then
-  set -- bench-serengeti:5100:bench-serengeti \
-    bench-nanomq:5101:bench-nanomq \
-    bench-mosquitto:5104:bench-mosquitto \
-    bench-rumqttd:5107:bench-rumqttd \
-    bench-vernemq:5113:bench-vernemq \
-    bench-hivemq:5118:bench-hivemq \
-    bench-fluxmq:5119:bench-fluxmq
+  set -- bench-serengeti:5100:serengeti-benchmark-serengeti \
+    bench-nanomq:5101:serengeti-benchmark-nanomq \
+    bench-mosquitto:5104:serengeti-benchmark-mosquitto \
+    bench-rumqttd:5107:serengeti-benchmark-rumqttd \
+    bench-vernemq:5113:serengeti-benchmark-vernemq \
+    bench-hivemq:5118:serengeti-benchmark-hivemq \
+    bench-fluxmq:5119:serengeti-benchmark-fluxmq
 fi
 
 mkdir -p "$RESULTS_DIR"

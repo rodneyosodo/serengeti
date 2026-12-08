@@ -74,12 +74,12 @@ fn encode_string(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
-fn connect_packet(client_id: &str) -> Vec<u8> {
+fn connect_packet_with_keepalive(client_id: &str, keepalive_secs: u16) -> Vec<u8> {
     let mut body = Vec::with_capacity(16 + client_id.len());
     encode_string(&mut body, "MQTT");
     body.push(0x04); // protocol level 4 (MQTT 3.1.1)
     body.push(0x02); // clean session
-    body.extend_from_slice(&60u16.to_be_bytes());
+    body.extend_from_slice(&keepalive_secs.to_be_bytes());
     encode_string(&mut body, client_id);
 
     let mut packet = Vec::with_capacity(body.len() + 5);
@@ -130,7 +130,15 @@ fn open_connection(addr: &str) -> std::io::Result<TcpStream> {
 }
 
 fn handshake(stream: &mut TcpStream, client_id: &str) -> std::io::Result<()> {
-    stream.write_all(&connect_packet(client_id))?;
+    handshake_with_keepalive(stream, client_id, 60)
+}
+
+fn handshake_with_keepalive(
+    stream: &mut TcpStream,
+    client_id: &str,
+    keepalive_secs: u16,
+) -> std::io::Result<()> {
+    stream.write_all(&connect_packet_with_keepalive(client_id, keepalive_secs))?;
     let mut connack = [0u8; 4];
     stream.read_exact(&mut connack)?;
     if connack[0] != 0x20 || connack[3] != 0 {
@@ -294,7 +302,57 @@ fn run_clear_retained(args: &Args) {
     exit_on_error(stream.flush(), "flush retained-clear publisher");
     // QoS 0 has no PUBACK; give the broker a moment to apply the deletes.
     thread::sleep(Duration::from_secs(settle_seconds));
+    confirm_retained_cleared(&addr, &topic_prefix);
     println!("RESULT cleared={count}");
+}
+
+/// Confirm the deletes actually landed before the caller samples its
+/// baseline: subscribe to `<prefix>/#` and require a cycle with no
+/// retained delivery. A retained PUBLISH arriving means deletes are
+/// still pending, so retry for a bounded period instead of assuming a
+/// fixed sleep was enough. Exits non-zero if they never land.
+fn confirm_retained_cleared(addr: &str, topic_prefix: &str) {
+    let filter = format!("{topic_prefix}/#");
+    for attempt in 0..20 {
+        let client_id = format!("clear-verify-{}-{attempt}", std::process::id());
+        let mut stream = exit_on_error(open_connection(addr), "connect retained verifier");
+        exit_on_error(
+            handshake(&mut stream, &client_id),
+            "retained verifier handshake",
+        );
+        exit_on_error(
+            stream.write_all(&subscribe_packet(1, &filter, 0)),
+            "retained verifier subscribe",
+        );
+        exit_on_error(
+            stream.set_read_timeout(Some(Duration::from_millis(400))),
+            "retained verifier read timeout",
+        );
+        let mut reader = BufReader::with_capacity(1 << 16, stream);
+        let mut retained_seen = 0usize;
+        loop {
+            match read_packet(&mut reader) {
+                Ok((3, _)) => retained_seen += 1,
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("retained verifier read failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if retained_seen == 0 {
+            return;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    eprintln!("retained messages under {topic_prefix}/# still present after clear");
+    std::process::exit(1);
 }
 
 fn run_raw_idle(args: &Args) {
@@ -605,7 +663,13 @@ fn run_idle(args: &Args) {
     for i in 0..count {
         let client_id = format!("idle-{}-{i}", std::process::id());
         let mut stream = exit_on_error(open_connection(&addr), "connect idle client");
-        exit_on_error(handshake(&mut stream, &client_id), "idle handshake");
+        // Keepalive 0 disables MQTT keepalive expiry: the clients send no
+        // further packets, so a finite keepalive would let the broker drop
+        // them part-way through a long hold and corrupt the RSS sample.
+        exit_on_error(
+            handshake_with_keepalive(&mut stream, &client_id, 0),
+            "idle handshake",
+        );
         if let Some(topic) = &subscribe_topic {
             exit_on_error(subscribe(&mut stream, topic), "idle subscribe");
         }
