@@ -6,6 +6,10 @@ use bytes::BytesMut;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream as StdTcpStream;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -29,13 +33,36 @@ pub(crate) enum Incoming {
 pub(crate) struct IncomingQueue {
     queue: Mutex<Vec<Incoming>>,
     notify: Notify,
+    /// Write end of a socketpair the parking task includes in its `poll`
+    /// set, so a push wakes `poll` immediately instead of waiting for the
+    /// poll timeout. (Unix only; other platforms wake via `notify` plus a
+    /// bounded poll timeout.)
+    #[cfg(unix)]
+    wake_writer: Mutex<UnixStream>,
+    #[cfg(unix)]
+    wake_reader: Mutex<UnixStream>,
 }
 
 impl IncomingQueue {
     fn new() -> Arc<Self> {
+        #[cfg(unix)]
+        let (wake_writer, wake_reader) = {
+            let (writer, reader) = UnixStream::pair().expect("socketpair for parking wakeup");
+            writer
+                .set_nonblocking(true)
+                .expect("nonblocking wake writer");
+            reader
+                .set_nonblocking(true)
+                .expect("nonblocking wake reader");
+            (Mutex::new(writer), Mutex::new(reader))
+        };
         Arc::new(Self {
             queue: Mutex::new(Vec::new()),
             notify: Notify::new(),
+            #[cfg(unix)]
+            wake_writer,
+            #[cfg(unix)]
+            wake_reader,
         })
     }
 
@@ -44,7 +71,40 @@ impl IncomingQueue {
             Ok(mut queue) => queue.push(incoming),
             Err(poisoned) => poisoned.into_inner().push(incoming),
         }
+        #[cfg(unix)]
+        {
+            // A full wake pipe already holds a pending wakeup; ignore errors.
+            let mut writer = match self.wake_writer.lock() {
+                Ok(writer) => writer,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let _ = writer.write_all(&[1u8]);
+        }
         self.notify.notify_one();
+    }
+
+    #[cfg(unix)]
+    fn wake_reader_fd(&self) -> i32 {
+        self.wake_reader
+            .lock()
+            .map(|reader| reader.as_raw_fd())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().as_raw_fd())
+    }
+
+    /// Drain any pending wakeup bytes (nonblocking). Unix only.
+    #[cfg(unix)]
+    fn drain_wake(&self) {
+        let mut reader = match self.wake_reader.lock() {
+            Ok(reader) => reader,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut scratch = [0u8; 64];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
     }
 
     fn drain_into(&self, out: &mut Vec<Incoming>) {
@@ -90,11 +150,13 @@ enum Parked {
 }
 
 /// Holds idle connections without a Tokio task, a session allocation, or a
-/// per-connection mpsc channel. A single task probes sockets with
-/// nonblocking reads and dispatches handshake/promotion work to tracked
-/// tasks, creating a session only when bytes are ready. Probing still costs
-/// one `read` syscall per parked socket per sweep, but sweeps yield between
-/// batches so they cannot starve the runtime.
+/// per-connection mpsc channel. A single task waits on the parked sockets
+/// with `poll(2)` (on Unix) and dispatches handshake/promotion work to
+/// tracked tasks, creating a session only when bytes are ready. Waiting in
+/// the kernel makes idle parked connections cost no CPU at all, however
+/// many there are, and wakeups are immediate when a socket becomes
+/// readable. The poll timeout is capped so handshake/keepalive deadlines
+/// are still honoured promptly.
 pub(crate) struct ParkingLot {
     incoming: Arc<IncomingQueue>,
     handle: JoinHandle<()>,
@@ -141,19 +203,166 @@ impl ParkingLot {
     }
 }
 
-/// Bounds on work done per parking-loop iteration. Incoming items and
-/// parked probes are processed in bounded batches, and a sweep runs
-/// whenever it is due at an iteration boundary — so sustained connection
-/// churn cannot starve idle probes, and a large sweep cannot starve
-/// incoming notifications (both revisit the wait below promptly).
+/// Bounds on work done per parking-loop iteration. Incoming items are
+/// processed in bounded batches so sustained connection churn cannot
+/// starve parked-socket activity (and vice versa: the wait below returns
+/// as soon as any parked socket is readable).
 const PARK_BATCH: usize = 64;
-const PARK_SWEEP_BATCH: usize = 256;
-const PARK_SWEEP_MS: u64 = 5;
+/// Upper bound on one `poll` wait. Deadlines sooner than this shorten the
+/// wait; the cap also bounds shutdown notice latency when parked sockets
+/// exist. Expiry is only checked on timeout wakeups, so a cap of 100 ms
+/// adds at most that much latency to deadline handling — irrelevant next
+/// to MQTT keepalive timescales (seconds).
+const PARK_POLL_TIMEOUT_MS: u64 = 100;
+/// Non-Unix fallback: probe every parked entry once per interval.
+#[cfg(not(unix))]
+const PARK_SWEEP_MS: u64 = 20;
+
+fn entry_deadline(entry: &Parked) -> Option<tokio::time::Instant> {
+    match entry {
+        Parked::Handshake { deadline, .. } => Some(*deadline),
+        Parked::Idle(session) => session.keepalive_deadline,
+    }
+}
+
+/// Whole milliseconds from `now` until `deadline`, rounded up so a
+/// positive sub-millisecond remainder yields 1 (truncating it to a zero
+/// poll timeout would spin on immediate polls until the deadline
+/// passes). Zero when the deadline has already passed.
+fn ms_until(deadline: tokio::time::Instant, now: tokio::time::Instant) -> u64 {
+    let duration = deadline.saturating_duration_since(now);
+    let millis = duration.as_millis() as u64;
+    if millis == 0 && !duration.is_zero() {
+        1
+    } else {
+        millis
+    }
+}
+
+/// Milliseconds until the nearest parked deadline, capped at
+/// `PARK_POLL_TIMEOUT_MS`. Zero when a deadline has already passed.
+fn poll_timeout_ms(parked: &VecDeque<Parked>) -> i32 {
+    let now = tokio::time::Instant::now();
+    let mut timeout = PARK_POLL_TIMEOUT_MS;
+    for entry in parked {
+        if let Some(deadline) = entry_deadline(entry) {
+            timeout = timeout.min(ms_until(deadline, now));
+            if timeout == 0 {
+                break;
+            }
+        }
+    }
+    timeout.min(i32::MAX as u64) as i32
+}
+
+/// Indices of parked entries whose sockets were readable after a wait.
+struct ParkWait {
+    ready: Vec<usize>,
+    /// Full-scan mode (non-Unix fallback): probe every entry once via
+    /// `pop_front` rotation instead of indexed removals, which would be
+    /// quadratic in the number of parked entries.
+    scan_all: bool,
+}
+
+#[cfg(unix)]
+fn entry_fd(entry: &Parked) -> i32 {
+    match entry {
+        Parked::Handshake { stream, .. } => stream.as_raw_fd(),
+        Parked::Idle(session) => session.stream.as_raw_fd(),
+    }
+}
+
+/// Wait until a parked socket is readable, new incoming work arrives, the
+/// nearest deadline expires, or `timeout_ms` elapses (0 = non-blocking
+/// readiness scan, used to interleave parked probes with incoming-work
+/// batches). On Unix this blocks in `poll(2)` on a blocking-pool thread —
+/// the kernel wakes it the instant any parked socket is readable, so idle
+/// parked connections cost no syscalls and no CPU. Elsewhere, sleep to
+/// the nearest deadline (capped) and probe every entry once.
+///
+/// A non-`EINTR` poll error is logged, backed off briefly, and reported
+/// as an empty wait so the caller probes expired/rotating entries and
+/// retries instead of spinning on zeroed results. Only a dead blocking
+/// pool (runtime shutting down) returns `None`.
+async fn wait_parked(
+    parked: &VecDeque<Parked>,
+    config: &ParkingConfig,
+    timeout_ms: i32,
+) -> Option<ParkWait> {
+    #[cfg(unix)]
+    {
+        let wake_fd = config.incoming.wake_reader_fd();
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(parked.len() + 1);
+        fds.push(libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for entry in parked {
+            fds.push(libc::pollfd {
+                fd: entry_fd(entry),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let polled = tokio::task::spawn_blocking(move || {
+            loop {
+                let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+                if result >= 0 {
+                    return Ok(fds.iter().map(|fd| fd.revents).collect::<Vec<_>>());
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
+                }
+            }
+        })
+        .await
+        .ok()?;
+        let revents = match polled {
+            Ok(revents) => revents,
+            Err(error) => {
+                error!(%error, "poll on parked sockets failed; backing off");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                return Some(ParkWait {
+                    ready: Vec::new(),
+                    scan_all: false,
+                });
+            }
+        };
+        let ready: Vec<usize> = revents
+            .iter()
+            .skip(1)
+            .enumerate()
+            .filter(|(_, revents)| **revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0)
+            .map(|(index, _)| index)
+            .collect();
+        Some(ParkWait {
+            ready,
+            scan_all: false,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let timeout = Duration::from_millis(timeout_ms.max(0) as u64)
+            .min(Duration::from_millis(PARK_SWEEP_MS));
+        let _ = config;
+        tokio::time::sleep(timeout).await;
+        Some(ParkWait {
+            ready: Vec::new(),
+            scan_all: true,
+        })
+    }
+}
+
+/// Entries revalidated per bounded rotation pass (see `parking_loop`).
+const PARK_REVALIDATE_BATCH: usize = 256;
 
 async fn parking_loop(config: ParkingConfig) {
     let mut parked: VecDeque<Parked> = VecDeque::new();
     let mut pending: VecDeque<Incoming> = VecDeque::new();
-    let mut next_sweep = tokio::time::Instant::now() + Duration::from_millis(PARK_SWEEP_MS);
+    // Earliest time the next bounded ownership-revalidation batch is due.
+    let mut next_revalidate = tokio::time::Instant::now();
 
     loop {
         if config.shutdown_token.is_cancelled() {
@@ -186,43 +395,105 @@ async fn parking_loop(config: ParkingConfig) {
                 Incoming::Idle(session) => parked.push_back(Parked::Idle(session)),
             }
         }
-        if !pending.is_empty() {
-            // More incoming work is queued: yield to the runtime, then
-            // loop around (the sweep-due check below still runs first).
-            tokio::task::yield_now().await;
+        if parked.is_empty() {
+            if !pending.is_empty() {
+                // More incoming work is queued: yield to the runtime,
+                // then loop around to drain more of it.
+                tokio::task::yield_now().await;
+                continue;
+            }
+            // Nothing parked: wait for new incoming work or shutdown.
+            tokio::select! {
+                biased;
+                _ = config.shutdown_token.cancelled() => {
+                    parked.clear();
+                    break;
+                }
+                _ = config.incoming.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(PARK_POLL_TIMEOUT_MS)) => {}
+            }
             continue;
         }
 
-        // Bounded sweep if due. Checked on every iteration, including
-        // incoming-heavy ones, so ticker work cannot be starved by churn.
-        if tokio::time::Instant::now() >= next_sweep {
-            next_sweep = tokio::time::Instant::now() + Duration::from_millis(PARK_SWEEP_MS);
-            for _ in 0..PARK_SWEEP_BATCH {
+        // Visit parked sockets after every incoming batch. With a
+        // backlog the wait is a zero-timeout readiness scan, so batches
+        // and parked probes interleave instead of the backlog starving
+        // parked entries; without one, wait in the kernel until a parked
+        // socket is readable (or a deadline expires). New incoming work
+        // wakes the wait via the queue's wake socketpair.
+        let backlog = !pending.is_empty();
+        let timeout_ms = if backlog {
+            0
+        } else {
+            // Cap the wait by the next revalidation due time as well as
+            // the nearest entry deadline: an early wake (readiness or
+            // incoming work) must not postpone the ownership check by a
+            // fresh full interval (~200 ms worst case otherwise).
+            let until_revalidate = ms_until(next_revalidate, tokio::time::Instant::now());
+            poll_timeout_ms(&parked).min(until_revalidate.min(i32::MAX as u64) as i32)
+        };
+        let Some(wait) = wait_parked(&parked, &config, timeout_ms).await else {
+            // Blocking pool gone (runtime shutting down).
+            break;
+        };
+        #[cfg(unix)]
+        config.incoming.drain_wake();
+
+        // Shutdown may have begun during the wait: stop before probing
+        // or dispatching anything, so expiry during shutdown cannot
+        // publish wills (shutdown suppresses them, as at the loop top).
+        if config.shutdown_token.is_cancelled() {
+            parked.clear();
+            break;
+        }
+
+        if wait.scan_all {
+            // Non-Unix fallback: probe each entry that was parked at
+            // scan start exactly once, rotating via pop_front/push_back.
+            // Indexed removals over the whole queue would shift the
+            // deque quadratically (O(N^2) element moves at large N).
+            for _ in 0..parked.len() {
                 let Some(entry) = parked.pop_front() else {
                     break;
                 };
                 dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
             }
-            if !parked.is_empty() {
-                // Sweep rotated through a full batch; make the next batch
-                // due promptly instead of waiting a whole interval.
-                next_sweep = tokio::time::Instant::now();
-            }
-        }
-
-        if !pending.is_empty() {
             continue;
         }
-        // Nothing to do: wait for new incoming work, shutdown, or the
-        // next sweep deadline (at most PARK_SWEEP_MS away).
-        tokio::select! {
-            biased;
-            _ = config.shutdown_token.cancelled() => {
-                parked.clear();
-                break;
+
+        // Probe, after every wait (not just timeouts — unrelated
+        // readiness must not keep an expired entry parked):
+        // - readable entries from poll,
+        // - entries whose deadline has passed (`probe_parked` performs
+        //   the read-before-expire check itself),
+        // - a bounded rotating batch of the oldest entries, at most
+        //   once per poll-timeout interval. This revalidates client-ID
+        //   ownership for silent entries that have no deadline (e.g.
+        //   keep_alive=0): a takeover leaves them stale but unreadable,
+        //   and `probe_parked` drops stale generations. Entries that
+        //   stay push to the back, so the full set rotates through
+        //   within ceil(N / PARK_REVALIDATE_BATCH) intervals.
+        let mut indices = wait.ready;
+        let now = tokio::time::Instant::now();
+        indices.extend(
+            parked
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry_deadline(entry).is_some_and(|d| d <= now))
+                .map(|(index, _)| index),
+        );
+        if now >= next_revalidate {
+            next_revalidate = now + Duration::from_millis(PARK_POLL_TIMEOUT_MS);
+            indices.extend(0..parked.len().min(PARK_REVALIDATE_BATCH));
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        // Descending indices keep earlier removals from shifting the
+        // positions of entries still to probe.
+        for index in indices.into_iter().rev() {
+            if let Some(entry) = parked.remove(index) {
+                dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
             }
-            _ = config.incoming.notified() => {}
-            _ = tokio::time::sleep_until(next_sweep) => {}
         }
     }
 }
@@ -437,12 +708,12 @@ async fn handshake(
 
     // Claim ownership of this client ID: any parked entry for the same ID
     // now holds a stale generation and will be dropped on its next probe.
-    let generation = config.state.claim_client_generation(&client_id).await;
+    let generation = config.state.claim_client_generation(&client_id);
 
     // A persistent session with in-flight messages needs the full CONNECT
     // path so it can resend them. Re-encode CONNECT and prepend any bytes the
     // client already pipelined after it.
-    if !clean_session && config.state.get_session_state(&client_id).await.is_some() {
+    if !clean_session && config.state.get_session_state(&client_id).is_some() {
         let mut raw = BytesMut::with_capacity(read_buf.len() + 64);
         Packet::Connect {
             keep_alive,
@@ -467,8 +738,7 @@ async fn handshake(
     if clean_session && existing_subscriptions > 0 {
         config
             .state
-            .remove_client_subscriptions_if_current(&client_id, generation)
-            .await;
+            .remove_client_subscriptions_if_current(&client_id, generation);
         existing_subscriptions = 0;
     }
 
@@ -613,16 +883,14 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
                 // Conditional commit: if a newer connection claimed the ID
                 // after the advisory check above, this empty snapshot must
                 // not overwrite its state.
-                state
-                    .store_session_state_if_current(
-                        client_id.clone(),
-                        Some(generation),
-                        crate::broker::state::SessionState {
-                            clean_session: false,
-                            in_flight_messages: Default::default(),
-                        },
-                    )
-                    .await;
+                state.store_session_state_if_current(
+                    client_id.clone(),
+                    Some(generation),
+                    crate::broker::state::SessionState {
+                        clean_session: false,
+                        in_flight_messages: Default::default(),
+                    },
+                );
                 state.release_client_generation(&client_id, generation);
             });
         } else {

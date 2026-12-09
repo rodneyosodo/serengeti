@@ -1,3 +1,11 @@
+/// Whether a topic filter contains wildcards (`+` or `#`). Filters
+/// without wildcards can be resolved by exact key lookup instead of a
+/// scan over every retained message / ACL rule.
+#[inline]
+pub fn has_wildcards(pattern: &str) -> bool {
+    pattern.bytes().any(|b| b == b'+' || b == b'#')
+}
+
 /// Check if a publish topic matches a subscription pattern
 /// Handles MQTT wildcards:
 /// - '+' matches a single level

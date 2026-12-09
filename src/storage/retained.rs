@@ -84,6 +84,15 @@ impl RetainedStorage for RetainedMemoryStorage {
     ) -> Result<Vec<(Arc<str>, Arc<Message>)>, MqttError> {
         let guard = self.storage.pin();
 
+        // Fast path: a filter without wildcards is an exact topic lookup,
+        // not a scan over every retained message.
+        if !crate::utils::has_wildcards(pattern) {
+            return Ok(match guard.get(pattern) {
+                Some(msg) => vec![(Arc::from(pattern), Arc::new(msg.clone()))],
+                None => Vec::new(),
+            });
+        }
+
         // Collect matching entries - no lock held during iteration
         let matching: Vec<(Arc<str>, Arc<Message>)> = guard
             .iter()

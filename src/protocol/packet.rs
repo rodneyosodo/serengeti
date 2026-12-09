@@ -142,6 +142,11 @@ impl Packet {
                 payload,
                 packet_id,
             } => {
+                // Reserve the whole frame up front so the many small
+                // `put_*` calls below never re-check capacity or grow the
+                // buffer mid-frame. A no-op when the (reused) buffer is
+                // already large enough.
+                buf.reserve(5 + 2 + topic.len() + payload.len() + 2);
                 let mut first_byte = 0x30; // PUBLISH packet type
                 if *retain {
                     first_byte |= 0x01;
@@ -291,6 +296,21 @@ impl Packet {
 /// encoding so callers treating it as oversized reject the frame.
 /// Lets callers enforce a per-frame size limit before decoding a body
 /// that has already been fully buffered.
+/// Whether `buf` already holds one complete frame. Lets the session loop
+/// drain pipelined packets without re-entering `select!` (and recreating
+/// its timer futures) for every packet. An invalid length encoding counts
+/// as "complete" so the normal decode path produces the error.
+pub(crate) fn has_complete_frame(buf: &[u8]) -> bool {
+    if buf.len() < 2 {
+        return false;
+    }
+    match decode_remaining_length(&buf[1..]) {
+        Ok((Some(remaining), header_len)) => buf.len() >= 1 + header_len + remaining,
+        Ok((None, _)) => false,
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn frame_remaining_length(buf: &[u8]) -> Option<usize> {
     if buf.len() < 2 {
         return None;
@@ -574,11 +594,22 @@ fn decode_publish(
     let qos = QoS::try_from((flags >> 1) & 0x03)?;
     let retain = (flags & 0x01) != 0;
 
-    let topic_bytes = decode_bytes(buf)?;
-    validate_topic_name_bytes(&topic_bytes)?;
-    let topic: Arc<str> = std::str::from_utf8(&topic_bytes)
+    // Read the topic in place: one allocation (the `Arc<str>` below)
+    // instead of copying the topic into a temporary `Bytes` and then
+    // again into the `Arc`.
+    if buf.len() < 2 {
+        return Err(MqttError::MalformedPacket);
+    }
+    let topic_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if buf.len() < 2 + topic_len {
+        return Err(MqttError::MalformedPacket);
+    }
+    let topic_bytes = &buf[2..2 + topic_len];
+    validate_topic_name_bytes(topic_bytes)?;
+    let topic: Arc<str> = std::str::from_utf8(topic_bytes)
         .map(Arc::from)
         .map_err(|_| MqttError::MalformedPacket)?;
+    buf.advance(2 + topic_len);
 
     let packet_id = if qos != QoS::AtMostOnce {
         if buf.len() < 2 {
@@ -650,10 +681,7 @@ fn decode_subscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Packe
 
     let mut bytes_read = 2;
     while bytes_read < remaining_length {
-        let topic_bytes = decode_bytes(buf)?;
-
-        let topic =
-            String::from_utf8(topic_bytes.to_vec()).map_err(|_| MqttError::MalformedPacket)?;
+        let topic = decode_string(buf)?;
 
         validate_topic_filter(&topic)?;
 
@@ -699,10 +727,7 @@ fn decode_unsubscribe(buf: &mut BytesMut, remaining_length: usize) -> Result<Pac
 
     let mut bytes_read = 2;
     while bytes_read < remaining_length {
-        let topic_bytes = decode_bytes(buf)?;
-
-        let topic =
-            String::from_utf8(topic_bytes.to_vec()).map_err(|_| MqttError::MalformedPacket)?;
+        let topic = decode_string(buf)?;
 
         validate_topic_filter(&topic)?;
 

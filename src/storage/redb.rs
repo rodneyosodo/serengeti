@@ -184,6 +184,33 @@ impl RetainedStorage for RedbStorage {
             let table = read_txn
                 .open_table(RETAINED_TABLE)
                 .map_err(|e| MqttError::ConfigError(format!("Failed to open table: {}", e)))?;
+
+            // Fast path: a filter without wildcards is an exact key lookup,
+            // not a full-table scan with a decode per row.
+            if !crate::utils::has_wildcards(&pattern) {
+                return match table
+                    .get(pattern.as_str())
+                    .map_err(|e| MqttError::ConfigError(format!("Failed to get: {}", e)))?
+                {
+                    Some(value) => {
+                        let (stored, _): (StoredMessage, usize) =
+                            bincode::serde::decode_from_slice::<StoredMessage, _>(
+                                &value.value(),
+                                bincode::config::standard(),
+                            )
+                            .map_err(|e| {
+                                MqttError::ConfigError(format!(
+                                    "Failed to deserialize message: {}",
+                                    e
+                                ))
+                            })?;
+                        let message: Arc<Message> = stored.into();
+                        Ok(vec![(Arc::from(pattern.as_str()), message)])
+                    }
+                    None => Ok(Vec::new()),
+                };
+            }
+
             let mut messages = Vec::new();
 
             let iter = table
