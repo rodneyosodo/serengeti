@@ -232,7 +232,14 @@ fn poll_timeout_ms(parked: &VecDeque<Parked>) -> i32 {
     let mut timeout = PARK_POLL_TIMEOUT_MS;
     for entry in parked {
         if let Some(deadline) = entry_deadline(entry) {
-            let remaining = deadline.saturating_duration_since(now).as_millis() as u64;
+            let duration = deadline.saturating_duration_since(now);
+            let mut remaining = duration.as_millis() as u64;
+            // Round a positive sub-millisecond remainder up to 1 ms:
+            // truncating it to a zero poll timeout would spin on
+            // immediate polls until the deadline passes.
+            if remaining == 0 && !duration.is_zero() {
+                remaining = 1;
+            }
             timeout = timeout.min(remaining);
             if timeout == 0 {
                 break;
@@ -242,11 +249,9 @@ fn poll_timeout_ms(parked: &VecDeque<Parked>) -> i32 {
     timeout.min(i32::MAX as u64) as i32
 }
 
-/// Indices of parked entries to probe after a wait, plus whether the wait
-/// timed out with nothing readable (deadline expiry is due).
+/// Indices of parked entries whose sockets were readable after a wait.
 struct ParkWait {
     ready: Vec<usize>,
-    timed_out: bool,
 }
 
 #[cfg(unix)]
@@ -258,12 +263,22 @@ fn entry_fd(entry: &Parked) -> i32 {
 }
 
 /// Wait until a parked socket is readable, new incoming work arrives, the
-/// nearest deadline expires, or the poll timeout elapses. On Unix this
-/// blocks in `poll(2)` on a blocking-pool thread — the kernel wakes it the
-/// instant any parked socket is readable, so idle parked connections cost
-/// no syscalls and no CPU. Elsewhere, sleep to the nearest deadline
-/// (capped) and probe every entry once.
-async fn wait_parked(parked: &VecDeque<Parked>, config: &ParkingConfig) -> Option<ParkWait> {
+/// nearest deadline expires, or `timeout_ms` elapses (0 = non-blocking
+/// readiness scan, used to interleave parked probes with incoming-work
+/// batches). On Unix this blocks in `poll(2)` on a blocking-pool thread —
+/// the kernel wakes it the instant any parked socket is readable, so idle
+/// parked connections cost no syscalls and no CPU. Elsewhere, sleep to
+/// the nearest deadline (capped) and probe every entry once.
+///
+/// A non-`EINTR` poll error is logged, backed off briefly, and reported
+/// as an empty wait so the caller probes expired/rotating entries and
+/// retries instead of spinning on zeroed results. Only a dead blocking
+/// pool (runtime shutting down) returns `None`.
+async fn wait_parked(
+    parked: &VecDeque<Parked>,
+    config: &ParkingConfig,
+    timeout_ms: i32,
+) -> Option<ParkWait> {
     #[cfg(unix)]
     {
         let wake_fd = config.incoming.wake_reader_fd();
@@ -280,22 +295,28 @@ async fn wait_parked(parked: &VecDeque<Parked>, config: &ParkingConfig) -> Optio
                 revents: 0,
             });
         }
-        let timeout_ms = poll_timeout_ms(parked);
-        let revents = tokio::task::spawn_blocking(move || {
+        let polled = tokio::task::spawn_blocking(move || {
             loop {
                 let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
                 if result >= 0 {
-                    break;
+                    return Ok(fds.iter().map(|fd| fd.revents).collect::<Vec<_>>());
                 }
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
                 }
             }
-            fds.iter().map(|fd| fd.revents).collect::<Vec<_>>()
         })
         .await
         .ok()?;
-        let wake = revents.first().is_some_and(|r| r & libc::POLLIN != 0);
+        let revents = match polled {
+            Ok(revents) => revents,
+            Err(error) => {
+                error!(%error, "poll on parked sockets failed; backing off");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                return Some(ParkWait { ready: Vec::new() });
+            }
+        };
         let ready: Vec<usize> = revents
             .iter()
             .skip(1)
@@ -303,25 +324,28 @@ async fn wait_parked(parked: &VecDeque<Parked>, config: &ParkingConfig) -> Optio
             .filter(|(_, revents)| **revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0)
             .map(|(index, _)| index)
             .collect();
-        let timed_out = !wake && ready.is_empty();
-        Some(ParkWait { ready, timed_out })
+        Some(ParkWait { ready })
     }
     #[cfg(not(unix))]
     {
-        let timeout = Duration::from_millis(poll_timeout_ms(parked).max(0) as u64)
+        let timeout = Duration::from_millis(timeout_ms.max(0) as u64)
             .min(Duration::from_millis(PARK_SWEEP_MS));
         let _ = config;
         tokio::time::sleep(timeout).await;
         Some(ParkWait {
             ready: (0..parked.len()).collect(),
-            timed_out: false,
         })
     }
 }
 
+/// Entries revalidated per bounded rotation pass (see `parking_loop`).
+const PARK_REVALIDATE_BATCH: usize = 256;
+
 async fn parking_loop(config: ParkingConfig) {
     let mut parked: VecDeque<Parked> = VecDeque::new();
     let mut pending: VecDeque<Incoming> = VecDeque::new();
+    // Earliest time the next bounded ownership-revalidation batch is due.
+    let mut next_revalidate = tokio::time::Instant::now();
 
     loop {
         if config.shutdown_token.is_cancelled() {
@@ -354,14 +378,13 @@ async fn parking_loop(config: ParkingConfig) {
                 Incoming::Idle(session) => parked.push_back(Parked::Idle(session)),
             }
         }
-        if !pending.is_empty() {
-            // More incoming work is queued: yield to the runtime, then
-            // loop around to drain more of it.
-            tokio::task::yield_now().await;
-            continue;
-        }
-
         if parked.is_empty() {
+            if !pending.is_empty() {
+                // More incoming work is queued: yield to the runtime,
+                // then loop around to drain more of it.
+                tokio::task::yield_now().await;
+                continue;
+            }
             // Nothing parked: wait for new incoming work or shutdown.
             tokio::select! {
                 biased;
@@ -375,35 +398,51 @@ async fn parking_loop(config: ParkingConfig) {
             continue;
         }
 
-        // Wait in the kernel until a parked socket is readable (or a
-        // deadline expires). New incoming work wakes the wait via the
-        // queue's wake socketpair.
-        let Some(wait) = wait_parked(&parked, &config).await else {
+        // Visit parked sockets after every incoming batch. With a
+        // backlog the wait is a zero-timeout readiness scan, so batches
+        // and parked probes interleave instead of the backlog starving
+        // parked entries; without one, wait in the kernel until a parked
+        // socket is readable (or a deadline expires). New incoming work
+        // wakes the wait via the queue's wake socketpair.
+        let backlog = !pending.is_empty();
+        let timeout_ms = if backlog { 0 } else { poll_timeout_ms(&parked) };
+        let Some(wait) = wait_parked(&parked, &config, timeout_ms).await else {
             // Blocking pool gone (runtime shutting down).
             break;
         };
         #[cfg(unix)]
         config.incoming.drain_wake();
 
-        // Probe readable entries. Descending indices keep earlier
-        // removals from shifting the positions of entries still to probe.
+        // Probe, after every wait (not just timeouts — unrelated
+        // readiness must not keep an expired entry parked):
+        // - readable entries from poll,
+        // - entries whose deadline has passed (`probe_parked` performs
+        //   the read-before-expire check itself),
+        // - a bounded rotating batch of the oldest entries, at most
+        //   once per poll-timeout interval. This revalidates client-ID
+        //   ownership for silent entries that have no deadline (e.g.
+        //   keep_alive=0): a takeover leaves them stale but unreadable,
+        //   and `probe_parked` drops stale generations. Entries that
+        //   stay push to the back, so the full set rotates through
+        //   within ceil(N / PARK_REVALIDATE_BATCH) intervals.
         let mut indices = wait.ready;
-        // A timeout wakeup probes entries whose deadline has passed:
-        // `probe_parked` performs the read-before-expire check itself.
-        if wait.timed_out {
-            let now = tokio::time::Instant::now();
-            indices.extend(
-                parked
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| {
-                        entry_deadline(entry).is_some_and(|deadline| deadline <= now)
-                    })
-                    .map(|(index, _)| index),
-            );
+        let now = tokio::time::Instant::now();
+        indices.extend(
+            parked
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry_deadline(entry).is_some_and(|d| d <= now))
+                .map(|(index, _)| index),
+        );
+        if now >= next_revalidate {
+            next_revalidate = now + Duration::from_millis(PARK_POLL_TIMEOUT_MS);
+            indices.extend(0..parked.len().min(PARK_REVALIDATE_BATCH));
         }
-        indices.sort_unstable_by(|a, b| b.cmp(a));
-        for index in indices {
+        indices.sort_unstable();
+        indices.dedup();
+        // Descending indices keep earlier removals from shifting the
+        // positions of entries still to probe.
+        for index in indices.into_iter().rev() {
             if let Some(entry) = parked.remove(index) {
                 dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
             }

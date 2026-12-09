@@ -183,7 +183,9 @@ fn bench_router_route(c: &mut Criterion) {
                     },
                     |(router, state, message)| {
                         rt.block_on(async {
-                            router.route_message(&state, "test/topic", message).await;
+                            router
+                                .route_message(&state, "test/topic", message, None)
+                                .await;
                         });
                     },
                     criterion::BatchSize::SmallInput,

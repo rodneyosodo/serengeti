@@ -28,6 +28,10 @@ const SHRINK_IO_BUFFER_THRESHOLD: usize = 64 * 1024;
 const MAX_BATCH_MESSAGES: usize = 64;
 /// Maximum encoded bytes coalesced into one socket write.
 const MAX_BATCH_BYTES: usize = 64 * 1024;
+/// Maximum buffered inbound packets handled per drain pass before
+/// returning to the `select!` loop. Bounds how long a pipelined burst
+/// can delay outbound delivery and keepalive/park timer servicing.
+const MAX_DRAIN_PER_PASS: usize = 64;
 /// How long a connection with no subscriptions may sit idle before its
 /// session is moved out of a Tokio task into the shared parking lot.
 const PARK_IDLE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -182,15 +186,33 @@ impl Session {
                 message_rx = self.message_rx.take();
             }
 
-            // Drain every complete packet already buffered without
+            // Drain complete packets already buffered without
             // re-entering `select!` per packet: each select iteration
             // recreates timer futures (keepalive/park deadlines) even
             // when the next packet is sitting in `read_buf`. Pipelined
             // publishers (one socket read carrying many packets) skip
-            // that overhead entirely. The drain stops as soon as the
-            // buffer no longer holds a complete frame, so message
-            // delivery below still gets serviced between socket batches.
+            // that overhead entirely. The drain is bounded per pass
+            // (`MAX_DRAIN_PER_PASS`) and services the outbound queue
+            // between packets, so a self-subscribed publisher cannot
+            // fill its own queue and then wait (inside routing) for
+            // space that only this task can free, and queued deliveries
+            // are never delayed by more than one packet's handling.
+            let mut drained = 0;
             while crate::protocol::packet::has_complete_frame(&self.read_buf) {
+                if drained >= MAX_DRAIN_PER_PASS {
+                    break;
+                }
+                let first = match &mut message_rx {
+                    Some(rx) => rx.try_recv().ok(),
+                    None => None,
+                };
+                if let Some(first) = first
+                    && let Err(e) = self.send_message_batch(first, &mut message_rx).await
+                {
+                    error!("Error sending message: {}", e);
+                    break 'run;
+                }
+                drained += 1;
                 match self.read_packet().await {
                     Ok(Some(packet)) => {
                         self.last_activity = tokio::time::Instant::now();
@@ -528,7 +550,7 @@ impl Session {
         }
 
         self.router
-            .route_message(&self.state, &will.topic, message)
+            .route_message(&self.state, &will.topic, message, self.message_tx.as_ref())
             .await;
         Ok(())
     }
@@ -712,7 +734,12 @@ impl Session {
                     .and_then(|qos| qos.qos2_messages.remove(&packet_id))
                 {
                     self.router
-                        .route_message(&self.state, &message.topic, Arc::clone(&message))
+                        .route_message(
+                            &self.state,
+                            &message.topic,
+                            Arc::clone(&message),
+                            self.message_tx.as_ref(),
+                        )
                         .await;
                 }
                 self.send_packet(Packet::PubComp { packet_id }).await
@@ -999,13 +1026,13 @@ impl Session {
         match qos {
             QoS::AtMostOnce => {
                 self.router
-                    .route_message(&self.state, &topic, message)
+                    .route_message(&self.state, &topic, message, self.message_tx.as_ref())
                     .await;
                 Ok(())
             }
             QoS::AtLeastOnce => {
                 self.router
-                    .route_message(&self.state, &topic, message)
+                    .route_message(&self.state, &topic, message, self.message_tx.as_ref())
                     .await;
                 if let Some(pid) = packet_id {
                     self.send_packet(Packet::PubAck { packet_id: pid }).await

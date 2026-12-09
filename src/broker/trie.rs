@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Subscriber identifiers are reference counted so matching a publish does
@@ -39,30 +39,125 @@ impl Default for Children {
 /// Above this many children a node promotes from `Small` to `Large`.
 const LARGE_CHILDREN_THRESHOLD: usize = 16;
 
-/// Insert `client_id` into a subscriber list, returning `true` if newly
-/// added. Subscriber sets are almost always tiny (one fan-out topic
-/// rarely has hundreds of subscribers), so a linear scan is cheaper —
-/// and much smaller — than a `HashSet` per trie node.
-#[inline]
-fn insert_subscriber(list: &mut Vec<SubscriberId>, client_id: SubscriberId) -> bool {
-    if list.contains(&client_id) {
-        return false;
+/// Subscriber set of a trie node. Most topics have a handful of
+/// subscribers, so they live in a `Vec` — cheaper and smaller than a
+/// `HashSet` per node. A popular topic can have thousands of
+/// subscribers, where linear duplicate checks and removals would be
+/// quadratic under the global subscriptions lock (delaying unrelated
+/// routing); past `LARGE_SUBSCRIBER_THRESHOLD` the set promotes to a
+/// boxed `HashSet` so insert/remove stay O(1). Boxing keeps the node
+/// compact either way, and an absent set (`None` in the node) is empty.
+#[derive(Debug)]
+#[allow(clippy::box_collection)] // Boxing keeps TrieNode compact; intentional.
+enum SubscriberSet {
+    Small(Vec<SubscriberId>),
+    Large(Box<HashSet<SubscriberId>>),
+}
+
+impl Default for SubscriberSet {
+    fn default() -> Self {
+        SubscriberSet::Small(Vec::new())
     }
-    list.push(client_id);
-    true
+}
+
+/// Above this many subscribers a set promotes from `Small` to `Large`.
+const LARGE_SUBSCRIBER_THRESHOLD: usize = 32;
+
+impl SubscriberSet {
+    /// Insert `client_id`, returning `true` if newly added.
+    fn insert(&mut self, client_id: SubscriberId) -> bool {
+        if let SubscriberSet::Small(list) = self
+            && list.len() > LARGE_SUBSCRIBER_THRESHOLD
+        {
+            let SubscriberSet::Small(list) = std::mem::take(self) else {
+                unreachable!()
+            };
+            *self = SubscriberSet::Large(Box::new(list.into_iter().collect()));
+        }
+        match self {
+            SubscriberSet::Small(list) => {
+                if list.contains(&client_id) {
+                    return false;
+                }
+                list.push(client_id);
+                true
+            }
+            SubscriberSet::Large(set) => set.insert(client_id),
+        }
+    }
+
+    /// Remove `client_id`, returning `true` if present.
+    fn remove(&mut self, client_id: &str) -> bool {
+        match self {
+            SubscriberSet::Small(list) => match list.iter().position(|id| &**id == client_id) {
+                Some(pos) => {
+                    list.swap_remove(pos);
+                    true
+                }
+                None => false,
+            },
+            SubscriberSet::Large(set) => set.remove(client_id),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            SubscriberSet::Small(list) => list.is_empty(),
+            SubscriberSet::Large(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn extend_into(&self, result: &mut Vec<SubscriberId>) {
+        match self {
+            SubscriberSet::Small(list) => result.extend(list.iter().cloned()),
+            SubscriberSet::Large(set) => result.extend(set.iter().cloned()),
+        }
+    }
+}
+
+/// Slot holding a node's optional subscriber set.
+type SubscriberSlot = Option<Box<SubscriberSet>>;
+
+#[inline]
+fn slot_insert(slot: &mut SubscriberSlot, client_id: SubscriberId) -> bool {
+    slot.get_or_insert_with(|| Box::new(SubscriberSet::default()))
+        .insert(client_id)
+}
+
+#[inline]
+fn slot_remove(slot: &mut SubscriberSlot, client_id: &str) -> bool {
+    let removed = slot.as_mut().is_some_and(|set| set.remove(client_id));
+    if slot.as_ref().is_some_and(|set| set.is_empty()) {
+        *slot = None;
+    }
+    removed
+}
+
+#[inline]
+fn slot_is_empty(slot: &SubscriberSlot) -> bool {
+    slot.as_ref().is_none_or(|set| set.is_empty())
+}
+
+#[inline]
+fn slot_extend_into(slot: &SubscriberSlot, result: &mut Vec<SubscriberId>) {
+    if let Some(set) = slot {
+        set.extend_into(result);
+    }
 }
 
 /// A node in the topic trie representing one level of the topic hierarchy
 #[derive(Debug, Default)]
 struct TrieNode {
     /// Clients subscribed at this exact path
-    subscribers: Vec<SubscriberId>,
+    subscribers: SubscriberSlot,
     /// Children nodes for exact topic level matches
     children: Children,
     /// Single-level wildcard '+' node
     single_wildcard: Option<Box<TrieNode>>,
     /// Multi-level wildcard '#' subscribers (terminal node)
-    multi_wildcard_subscribers: Vec<SubscriberId>,
+    multi_wildcard_subscribers: SubscriberSlot,
 }
 
 impl TrieNode {
@@ -139,13 +234,13 @@ impl TrieNode {
     /// Insert a subscriber into the trie at this node's level
     fn insert(&mut self, remaining: Option<&str>, client_id: SubscriberId) -> bool {
         let Some(remaining) = remaining else {
-            return insert_subscriber(&mut self.subscribers, client_id);
+            return slot_insert(&mut self.subscribers, client_id);
         };
 
         let (current, rest) = split_first(remaining);
 
         match current {
-            "#" => insert_subscriber(&mut self.multi_wildcard_subscribers, client_id),
+            "#" => slot_insert(&mut self.multi_wildcard_subscribers, client_id),
             "+" => {
                 let node = self
                     .single_wildcard
@@ -159,22 +254,10 @@ impl TrieNode {
         }
     }
 
-    /// Remove a subscriber from a list, returning `true` if present.
-    #[inline]
-    fn remove_subscriber(list: &mut Vec<SubscriberId>, client_id: &str) -> bool {
-        match list.iter().position(|id| &**id == client_id) {
-            Some(pos) => {
-                list.swap_remove(pos);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Remove a subscriber from the trie
     fn remove(&mut self, remaining: Option<&str>, client_id: &str) -> (bool, bool) {
         let Some(remaining) = remaining else {
-            let removed = Self::remove_subscriber(&mut self.subscribers, client_id);
+            let removed = slot_remove(&mut self.subscribers, client_id);
             return (removed, self.is_empty());
         };
 
@@ -183,7 +266,7 @@ impl TrieNode {
 
         match current {
             "#" => {
-                removed = Self::remove_subscriber(&mut self.multi_wildcard_subscribers, client_id);
+                removed = slot_remove(&mut self.multi_wildcard_subscribers, client_id);
             }
             "+" => {
                 if let Some(node) = &mut self.single_wildcard {
@@ -210,8 +293,8 @@ impl TrieNode {
 
     /// Remove every subscription belonging to one client.
     fn remove_all(&mut self, client_id: &str) -> (bool, bool) {
-        let mut removed = Self::remove_subscriber(&mut self.subscribers, client_id);
-        removed |= Self::remove_subscriber(&mut self.multi_wildcard_subscribers, client_id);
+        let mut removed = slot_remove(&mut self.subscribers, client_id);
+        removed |= slot_remove(&mut self.multi_wildcard_subscribers, client_id);
 
         if let Some(node) = &mut self.single_wildcard {
             let (child_removed, empty) = node.remove_all(client_id);
@@ -243,18 +326,18 @@ impl TrieNode {
 
     /// Check if this node has no subscribers or children
     fn is_empty(&self) -> bool {
-        self.subscribers.is_empty()
+        slot_is_empty(&self.subscribers)
             && self.children_is_empty()
             && self.single_wildcard.is_none()
-            && self.multi_wildcard_subscribers.is_empty()
+            && slot_is_empty(&self.multi_wildcard_subscribers)
     }
 
     /// Find all subscribers matching a publish topic
     fn find_matching(&self, remaining: Option<&str>, result: &mut Vec<SubscriberId>) {
-        result.extend(self.multi_wildcard_subscribers.iter().cloned());
+        slot_extend_into(&self.multi_wildcard_subscribers, result);
 
         let Some(remaining) = remaining else {
-            result.extend(self.subscribers.iter().cloned());
+            slot_extend_into(&self.subscribers, result);
             return;
         };
 
@@ -541,6 +624,47 @@ mod tests {
         assert!(trie.remove_all("client42"));
         assert!(trie.find_matching("root/leaf42").is_empty());
         assert!(has(&trie.find_matching("root/leaf43"), "client43"));
+
+        // The promotion must actually have happened (Small would pass
+        // every assertion above): the "root" node's children are Large.
+        let root_node = trie.root.child("root").expect("root child exists");
+        assert!(
+            matches!(root_node.children, Children::Large(_)),
+            "children should have promoted to Large past the threshold"
+        );
+    }
+
+    #[test]
+    fn test_large_subscriber_set_promotes() {
+        // A popular topic with many subscribers promotes its set from
+        // Vec to HashSet; duplicates are still rejected and removals
+        // (including remove_all) keep working in the Large form.
+        let mut trie = TopicTrie::new();
+        for i in 0..100 {
+            assert!(trie.insert("fanout/topic", &format!("client{i}")));
+        }
+        assert!(!trie.insert("fanout/topic", "client42"));
+        assert_eq!(trie.find_matching("fanout/topic").len(), 100);
+
+        let topic_node = trie
+            .root
+            .child("fanout")
+            .and_then(|node| node.child("topic"))
+            .expect("topic node exists");
+        assert!(
+            matches!(
+                topic_node.subscribers.as_deref(),
+                Some(SubscriberSet::Large(_))
+            ),
+            "subscriber set should have promoted to Large past the threshold"
+        );
+
+        assert!(trie.remove("fanout/topic", "client42"));
+        assert!(!trie.remove("fanout/topic", "client42"));
+        assert_eq!(trie.find_matching("fanout/topic").len(), 99);
+        assert!(trie.remove_all("client7"));
+        assert_eq!(trie.find_matching("fanout/topic").len(), 98);
+        assert!(!has(&trie.find_matching("fanout/topic"), "client7"));
     }
 
     #[test]
