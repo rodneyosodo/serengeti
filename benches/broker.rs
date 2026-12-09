@@ -163,15 +163,17 @@ fn bench_router_route(c: &mut Criterion) {
                     || {
                         let state = BrokerState::new();
                         let router = Router::new(5);
+                        // Keep the receivers alive in the fixture:
+                        // dropping them here would close every channel,
+                        // and the timed call would measure failed sends
+                        // instead of live fan-out.
+                        let mut receivers = Vec::with_capacity(*n);
                         for i in 0..*n {
-                            let (tx, _rx) = mpsc::channel(1024);
-                            rt.block_on(async {
-                                state.register_client(format!("client{}", i), tx);
-                                state.add_subscription(
-                                    "test/topic".to_string(),
-                                    format!("client{}", i),
-                                );
-                            });
+                            let (tx, rx) = mpsc::channel(1024);
+                            receivers.push(rx);
+                            state.register_client(format!("client{}", i), tx);
+                            state
+                                .add_subscription("test/topic".to_string(), format!("client{}", i));
                         }
                         let message = Arc::new(Message {
                             topic: Arc::from("test/topic"),
@@ -179,9 +181,9 @@ fn bench_router_route(c: &mut Criterion) {
                             qos: QoS::AtMostOnce,
                             retain: false,
                         });
-                        (router, state, message)
+                        (router, state, message, receivers)
                     },
-                    |(router, state, message)| {
+                    |(router, state, message, _receivers)| {
                         rt.block_on(async {
                             router
                                 .route_message(&state, "test/topic", message, None)

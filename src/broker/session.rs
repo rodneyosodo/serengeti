@@ -202,6 +202,20 @@ impl Session {
                 if drained >= MAX_DRAIN_PER_PASS {
                     break;
                 }
+                // CONNECT handled earlier in this drain may have
+                // installed a receiver (persistent reconnect): adopt it
+                // before servicing more packets, keeping an existing
+                // local receiver when one is already installed.
+                if message_rx.is_none() {
+                    message_rx = self.message_rx.take();
+                }
+                // If the next buffered frame is DISCONNECT, discard the
+                // will *before* the outbound write below: if that write
+                // fails, cleanup must not publish a will the client
+                // already cancelled by sending DISCONNECT.
+                if self.read_buf.first().is_some_and(|b| b >> 4 == 14) {
+                    self.will_message = None;
+                }
                 let first = match &mut message_rx {
                     Some(rx) => rx.try_recv().ok(),
                     None => None,

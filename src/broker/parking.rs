@@ -225,6 +225,20 @@ fn entry_deadline(entry: &Parked) -> Option<tokio::time::Instant> {
     }
 }
 
+/// Whole milliseconds from `now` until `deadline`, rounded up so a
+/// positive sub-millisecond remainder yields 1 (truncating it to a zero
+/// poll timeout would spin on immediate polls until the deadline
+/// passes). Zero when the deadline has already passed.
+fn ms_until(deadline: tokio::time::Instant, now: tokio::time::Instant) -> u64 {
+    let duration = deadline.saturating_duration_since(now);
+    let millis = duration.as_millis() as u64;
+    if millis == 0 && !duration.is_zero() {
+        1
+    } else {
+        millis
+    }
+}
+
 /// Milliseconds until the nearest parked deadline, capped at
 /// `PARK_POLL_TIMEOUT_MS`. Zero when a deadline has already passed.
 fn poll_timeout_ms(parked: &VecDeque<Parked>) -> i32 {
@@ -232,15 +246,7 @@ fn poll_timeout_ms(parked: &VecDeque<Parked>) -> i32 {
     let mut timeout = PARK_POLL_TIMEOUT_MS;
     for entry in parked {
         if let Some(deadline) = entry_deadline(entry) {
-            let duration = deadline.saturating_duration_since(now);
-            let mut remaining = duration.as_millis() as u64;
-            // Round a positive sub-millisecond remainder up to 1 ms:
-            // truncating it to a zero poll timeout would spin on
-            // immediate polls until the deadline passes.
-            if remaining == 0 && !duration.is_zero() {
-                remaining = 1;
-            }
-            timeout = timeout.min(remaining);
+            timeout = timeout.min(ms_until(deadline, now));
             if timeout == 0 {
                 break;
             }
@@ -252,6 +258,10 @@ fn poll_timeout_ms(parked: &VecDeque<Parked>) -> i32 {
 /// Indices of parked entries whose sockets were readable after a wait.
 struct ParkWait {
     ready: Vec<usize>,
+    /// Full-scan mode (non-Unix fallback): probe every entry once via
+    /// `pop_front` rotation instead of indexed removals, which would be
+    /// quadratic in the number of parked entries.
+    scan_all: bool,
 }
 
 #[cfg(unix)]
@@ -314,7 +324,10 @@ async fn wait_parked(
             Err(error) => {
                 error!(%error, "poll on parked sockets failed; backing off");
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                return Some(ParkWait { ready: Vec::new() });
+                return Some(ParkWait {
+                    ready: Vec::new(),
+                    scan_all: false,
+                });
             }
         };
         let ready: Vec<usize> = revents
@@ -324,7 +337,10 @@ async fn wait_parked(
             .filter(|(_, revents)| **revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0)
             .map(|(index, _)| index)
             .collect();
-        Some(ParkWait { ready })
+        Some(ParkWait {
+            ready,
+            scan_all: false,
+        })
     }
     #[cfg(not(unix))]
     {
@@ -333,7 +349,8 @@ async fn wait_parked(
         let _ = config;
         tokio::time::sleep(timeout).await;
         Some(ParkWait {
-            ready: (0..parked.len()).collect(),
+            ready: Vec::new(),
+            scan_all: true,
         })
     }
 }
@@ -405,13 +422,44 @@ async fn parking_loop(config: ParkingConfig) {
         // socket is readable (or a deadline expires). New incoming work
         // wakes the wait via the queue's wake socketpair.
         let backlog = !pending.is_empty();
-        let timeout_ms = if backlog { 0 } else { poll_timeout_ms(&parked) };
+        let timeout_ms = if backlog {
+            0
+        } else {
+            // Cap the wait by the next revalidation due time as well as
+            // the nearest entry deadline: an early wake (readiness or
+            // incoming work) must not postpone the ownership check by a
+            // fresh full interval (~200 ms worst case otherwise).
+            let until_revalidate = ms_until(next_revalidate, tokio::time::Instant::now());
+            poll_timeout_ms(&parked).min(until_revalidate.min(i32::MAX as u64) as i32)
+        };
         let Some(wait) = wait_parked(&parked, &config, timeout_ms).await else {
             // Blocking pool gone (runtime shutting down).
             break;
         };
         #[cfg(unix)]
         config.incoming.drain_wake();
+
+        // Shutdown may have begun during the wait: stop before probing
+        // or dispatching anything, so expiry during shutdown cannot
+        // publish wills (shutdown suppresses them, as at the loop top).
+        if config.shutdown_token.is_cancelled() {
+            parked.clear();
+            break;
+        }
+
+        if wait.scan_all {
+            // Non-Unix fallback: probe each entry that was parked at
+            // scan start exactly once, rotating via pop_front/push_back.
+            // Indexed removals over the whole queue would shift the
+            // deque quadratically (O(N^2) element moves at large N).
+            for _ in 0..parked.len() {
+                let Some(entry) = parked.pop_front() else {
+                    break;
+                };
+                dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
+            }
+            continue;
+        }
 
         // Probe, after every wait (not just timeouts — unrelated
         // readiness must not keep an expired entry parked):

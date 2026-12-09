@@ -100,24 +100,28 @@ impl Router {
             return;
         }
 
-        // Overlap the bounded waits: spawn one task per full queue and
-        // await them all, so total added latency is one timeout period
-        // (or the slowest drain), not one per slow subscriber.
+        // Overlap the bounded waits: spawn one task per full queue into
+        // a JoinSet and await them all, so total added latency is one
+        // timeout period (or the slowest drain), not one per slow
+        // subscriber. The JoinSet owns the sends: if this routing
+        // future is dropped (caller cancelled), dropping the set aborts
+        // the pending send tasks instead of detaching them to deliver
+        // later into queues the caller no longer watches.
         let timeout = Duration::from_secs(self.message_send_timeout);
-        let mut handles = Vec::with_capacity(full.len());
+        let mut pending = tokio::task::JoinSet::new();
         for (client_id, sender) in full {
             let message = Arc::clone(&message);
-            handles.push(tokio::spawn(async move {
+            pending.spawn(async move {
                 let outcome = match tokio::time::timeout(timeout, sender.send(message)).await {
                     Ok(Ok(())) => SendOutcome::Sent,
                     Ok(Err(_)) => SendOutcome::Closed,
                     Err(_) => SendOutcome::TimedOut,
                 };
                 (client_id, outcome)
-            }));
+            });
         }
-        for handle in handles {
-            match handle.await {
+        while let Some(joined) = pending.join_next().await {
+            match joined {
                 Ok((_, SendOutcome::Sent)) => {}
                 Ok((client_id, SendOutcome::Closed)) => {
                     warn!(
@@ -153,27 +157,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_full_queue_does_not_delay_healthy_subscriber() {
-        // A full queue must not serialize waits in front of healthy
-        // subscribers: everyone is try_send'd first, full queues are
-        // waited on concurrently.
+    async fn test_full_queues_do_not_delay_healthy_or_stack_timeouts() {
+        // Two full queues: a healthy subscriber must still receive
+        // promptly (everyone is try_sendn first), and routing must
+        // finish after ONE timeout period total — a serial implementation
+        // would take two periods (one per full queue) and fail below.
         let state = BrokerState::new();
-        let router = Router::new(1);
+        let router = Router::new(2);
 
-        let (slow_tx, _slow_rx) = mpsc::channel(1);
-        slow_tx
-            .try_send(Arc::new(Message {
+        let filler = || {
+            Arc::new(Message {
                 topic: Arc::from("test/topic"),
                 payload: bytes::Bytes::from("filler"),
                 qos: QoS::AtMostOnce,
                 retain: false,
-            }))
-            .unwrap();
+            })
+        };
+        let (slow1_tx, _slow1_rx) = mpsc::channel(1);
+        slow1_tx.try_send(filler()).unwrap();
+        let (slow2_tx, _slow2_rx) = mpsc::channel(1);
+        slow2_tx.try_send(filler()).unwrap();
         let (healthy_tx, mut healthy_rx) = mpsc::channel(16);
-        state.register_client("slow".to_string(), slow_tx);
+        state.register_client("slow1".to_string(), slow1_tx);
+        state.register_client("slow2".to_string(), slow2_tx);
         state.register_client("healthy".to_string(), healthy_tx);
+        for client in ["slow1", "slow2", "healthy"] {
+            state.add_subscription("test/topic".to_string(), client.to_string());
+        }
+
+        let message = Arc::new(Message {
+            topic: Arc::from("test/topic"),
+            payload: bytes::Bytes::from("test"),
+            qos: QoS::AtMostOnce,
+            retain: false,
+        });
+        let began = std::time::Instant::now();
+        let route = {
+            let state = state.clone();
+            let message = Arc::clone(&message);
+            tokio::spawn(async move {
+                router
+                    .route_message(&state, "test/topic", message, None)
+                    .await
+            })
+        };
+
+        // Healthy subscriber receives while both full-queue waits are
+        // still outstanding.
+        let delivered =
+            tokio::time::timeout(std::time::Duration::from_millis(500), healthy_rx.recv()).await;
+        assert!(delivered.is_ok_and(|msg| msg.is_some()));
+        assert!(
+            !route.is_finished(),
+            "routing should still be waiting on full queues"
+        );
+
+        route.await.unwrap();
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(3000),
+            "routing took {elapsed:?}; serial waits would take >= 4s (2 queues x 2s timeout)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_routing_aborts_pending_sends() {
+        // Dropping the routing future must abort pending full-queue
+        // sends (JoinSet ownership), not detach them to deliver later.
+        let state = BrokerState::new();
+        let router = Router::new(5);
+
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Arc::new(Message {
+            topic: Arc::from("test/topic"),
+            payload: bytes::Bytes::from("filler"),
+            qos: QoS::AtMostOnce,
+            retain: false,
+        }))
+        .unwrap();
+        state.register_client("slow".to_string(), tx);
         state.add_subscription("test/topic".to_string(), "slow".to_string());
-        state.add_subscription("test/topic".to_string(), "healthy".to_string());
 
         let message = Arc::new(Message {
             topic: Arc::from("test/topic"),
@@ -190,18 +253,18 @@ mod tests {
                     .await
             })
         };
+        // Let routing reach the pending-send wait, then cancel it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        route.abort();
+        let _ = route.await;
 
-        // Healthy subscriber receives promptly even though the slow
-        // queue's bounded wait is still outstanding.
-        let delivered =
-            tokio::time::timeout(std::time::Duration::from_millis(500), healthy_rx.recv()).await;
-        assert!(delivered.is_ok_and(|msg| msg.is_some()));
-
-        // Routing completes after the single bounded timeout, not one
-        // timeout per full subscriber.
-        let began = std::time::Instant::now();
-        route.await.unwrap();
-        assert!(began.elapsed() < std::time::Duration::from_millis(1500));
+        // Free space in the slow queue; the aborted send must not land.
+        assert!(rx.recv().await.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "cancelled routing still delivered its pending send"
+        );
     }
 
     #[tokio::test]
