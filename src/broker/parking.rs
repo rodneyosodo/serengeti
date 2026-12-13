@@ -1,7 +1,10 @@
 use crate::auth::AuthManager;
 use crate::broker::session::{ParkedSession, RunOutcome, Session, will_from_packet};
-use crate::broker::state::BrokerState;
+use crate::broker::state::{BrokerState, SERVER_RECEIVE_MAXIMUM, SERVER_TOPIC_ALIAS_MAXIMUM};
+use crate::error::MqttError;
 use crate::protocol::packet::{Packet, validate_client_id};
+use crate::protocol::properties::{ConnackProperties, ConnectProperties};
+use crate::protocol::types::{ProtocolVersion, now_ms, reason_code};
 use bytes::BytesMut;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -24,7 +27,7 @@ use uuid::Uuid;
 /// that became idle and is being returned from a worker.
 pub(crate) enum Incoming {
     Raw { stream: StdTcpStream },
-    Idle(ParkedSession),
+    Idle(Box<ParkedSession>),
 }
 
 /// Shared queue between the accept loop / session workers and the parking
@@ -392,7 +395,7 @@ async fn parking_loop(config: ParkingConfig) {
                     };
                     dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
                 }
-                Incoming::Idle(session) => parked.push_back(Parked::Idle(session)),
+                Incoming::Idle(session) => parked.push_back(Parked::Idle(*session)),
             }
         }
         if parked.is_empty() {
@@ -515,12 +518,14 @@ fn read_available(
 struct ConnectReady {
     stream: StdTcpStream,
     read_buf: BytesMut,
+    protocol_version: ProtocolVersion,
     client_id: String,
     clean_session: bool,
     keep_alive: u16,
     username: Option<String>,
     password: Option<String>,
     will: Option<crate::protocol::packet::WillMessage>,
+    properties: ConnectProperties,
 }
 
 enum ProbeOutcome {
@@ -559,21 +564,25 @@ fn probe_parked(entry: Parked, config: &ParkingConfig) -> ProbeOutcome {
                 Err(_) => ProbeOutcome::Drop,
                 Ok(_) => match Packet::decode(&mut read_buf) {
                     Ok(Some(Packet::Connect {
+                        protocol_version,
                         client_id,
-                        clean_session,
+                        clean_start: clean_session,
                         keep_alive,
                         username,
                         password,
                         will,
+                        properties,
                     })) => ProbeOutcome::Handshake(ConnectReady {
                         stream,
                         read_buf,
+                        protocol_version,
                         client_id,
                         clean_session,
                         keep_alive,
                         username,
                         password,
                         will,
+                        properties,
                     }),
                     Ok(Some(_)) => ProbeOutcome::Drop,
                     Ok(None) => {
@@ -595,6 +604,19 @@ fn probe_parked(entry: Parked, config: &ParkingConfig) -> ProbeOutcome {
                                 deadline,
                             })
                         }
+                    }
+                    Err(MqttError::UnsupportedProtocolVersion(_)) => {
+                        // CONNACK with Reason 0x84 in v5 format, then close.
+                        let packet = Packet::connack(
+                            false,
+                            reason_code::UNSUPPORTED_PROTOCOL_VERSION,
+                            ProtocolVersion::Mqtt5,
+                        );
+                        let mut buffer = BytesMut::with_capacity(8);
+                        packet.encode(&mut buffer);
+                        let mut stream = stream;
+                        let _ = stream.write_all(&buffer);
+                        ProbeOutcome::Drop
                     }
                     Err(_) => ProbeOutcome::Drop,
                 },
@@ -651,17 +673,19 @@ fn spawn_handshake(ready: ConnectReady, config: ParkingConfig) {
         let parked = handshake(
             ready.stream,
             ready.read_buf,
+            ready.protocol_version,
             ready.client_id,
             ready.clean_session,
             ready.keep_alive,
             ready.username,
             ready.password,
             ready.will,
+            ready.properties,
             &config,
         )
         .await;
         if let Some(Parked::Idle(session)) = parked {
-            config.incoming.push(Incoming::Idle(session));
+            config.incoming.push(Incoming::Idle(Box::new(session)));
         }
     });
 }
@@ -670,16 +694,37 @@ fn spawn_handshake(ready: ConnectReady, config: ParkingConfig) {
 async fn handshake(
     mut stream: StdTcpStream,
     read_buf: BytesMut,
+    protocol_version: ProtocolVersion,
     client_id: String,
     clean_session: bool,
     keep_alive: u16,
     username: Option<String>,
     password: Option<String>,
     will: Option<crate::protocol::packet::WillMessage>,
+    properties: ConnectProperties,
     config: &ParkingConfig,
 ) -> Option<Parked> {
-    if !validate_client_id(&client_id) && !clean_session {
-        let _ = send_connack(&mut stream, 2);
+    let is_v5 = protocol_version.is_v5();
+    let v3_connack = |rc: u8| Packet::connack(false, rc, ProtocolVersion::Mqtt311);
+    let v5_connack_code = |rc: u8| Packet::connack(false, rc, ProtocolVersion::Mqtt5);
+
+    if is_v5 {
+        if client_id.is_empty() && !clean_session {
+            let _ = send_connack(
+                &mut stream,
+                v5_connack_code(reason_code::CLIENT_IDENTIFIER_NOT_VALID),
+            );
+            return None;
+        }
+        if properties.authentication_method.is_some() {
+            let _ = send_connack(
+                &mut stream,
+                v5_connack_code(reason_code::BAD_AUTHENTICATION_METHOD),
+            );
+            return None;
+        }
+    } else if !validate_client_id(&client_id) && !clean_session {
+        let _ = send_connack(&mut stream, v3_connack(2));
         return None;
     }
 
@@ -688,11 +733,19 @@ async fn handshake(
             .auth_manager
             .authenticate(username.as_deref(), password.as_deref())
     {
-        let _ = send_connack(&mut stream, 4);
+        if is_v5 {
+            let _ = send_connack(
+                &mut stream,
+                v5_connack_code(reason_code::BAD_USERNAME_OR_PASSWORD),
+            );
+        } else {
+            let _ = send_connack(&mut stream, v3_connack(4));
+        }
         return None;
     }
 
-    let client_id = if client_id.is_empty() {
+    let supplied_empty_id = client_id.is_empty();
+    let client_id = if supplied_empty_id {
         Uuid::now_v7().to_string()
     } else {
         client_id
@@ -709,19 +762,29 @@ async fn handshake(
     // Claim ownership of this client ID: any parked entry for the same ID
     // now holds a stale generation and will be dropped on its next probe.
     let generation = config.state.claim_client_generation(&client_id);
+    let connection_seq = config.state.note_new_connection(&client_id, clean_session);
+
+    // Expired prior sessions do not count as resumable sessions.
+    config.state.prune_expired_session(&client_id);
+    let prior_session_state = config.state.get_session_state(&client_id).is_some();
+    let prior_session =
+        !clean_session && (prior_session_state || config.state.subscription_count(&client_id) > 0);
 
     // A persistent session with in-flight messages needs the full CONNECT
-    // path so it can resend them. Re-encode CONNECT and prepend any bytes the
-    // client already pipelined after it.
-    if !clean_session && config.state.get_session_state(&client_id).is_some() {
+    // path so it can resend them. Re-encode CONNECT (version, flags and
+    // properties preserved) and prepend any bytes the client already
+    // pipelined after it.
+    if !clean_session && prior_session_state {
         let mut raw = BytesMut::with_capacity(read_buf.len() + 64);
         Packet::Connect {
+            protocol_version,
             keep_alive,
             client_id,
-            clean_session,
+            clean_start: clean_session,
             username,
             password,
             will,
+            properties,
         }
         .encode(&mut raw);
         raw.extend_from_slice(&read_buf);
@@ -739,10 +802,39 @@ async fn handshake(
         config
             .state
             .remove_client_subscriptions_if_current(&client_id, generation);
+        config
+            .state
+            .remove_session_state_if_current(&client_id, Some(generation));
         existing_subscriptions = 0;
     }
 
-    if send_connack(&mut stream, 0).is_err() {
+    // CONNACK: 3.1.1 return-code form, or 5.0 reason-code form with the
+    // broker's negotiation properties.
+    let connack = if is_v5 {
+        let mut props = ConnackProperties::default();
+        if supplied_empty_id {
+            props.assigned_client_identifier = Some(client_id.clone());
+        }
+        props.receive_maximum = Some(SERVER_RECEIVE_MAXIMUM);
+        props.retain_available = Some(1);
+        props.maximum_packet_size = Some(config.max_read_buffer_size as u32);
+        props.topic_alias_maximum = Some(SERVER_TOPIC_ALIAS_MAXIMUM);
+        props.wildcard_subscription_available = Some(1);
+        props.subscription_identifiers_available = Some(1);
+        props.shared_subscription_available = Some(1);
+        if properties.request_response_information.unwrap_or(false) {
+            props.response_information = Some("serengeti".to_string());
+        }
+        Packet::ConnAck {
+            session_present: prior_session,
+            reason_code: reason_code::SUCCESS,
+            protocol_version,
+            properties: props,
+        }
+    } else {
+        Packet::connack(prior_session, 0, ProtocolVersion::Mqtt311)
+    };
+    if send_connack(&mut stream, connack).is_err() {
         config
             .state
             .release_client_generation(&client_id, generation);
@@ -756,6 +848,14 @@ async fn handshake(
         None
     };
 
+    let session_expiry_interval = if is_v5 {
+        properties.session_expiry_interval.unwrap_or(0)
+    } else if clean_session {
+        0
+    } else {
+        u32::MAX
+    };
+
     let parked = ParkedSession {
         stream,
         client_id,
@@ -766,6 +866,16 @@ async fn handshake(
         keep_alive,
         will_message,
         username,
+        protocol_version,
+        session_expiry_interval,
+        receive_maximum: properties.receive_maximum.unwrap_or(u16::MAX),
+        maximum_packet_size: properties.maximum_packet_size.unwrap_or(u32::MAX),
+        topic_alias_maximum: properties.topic_alias_maximum.unwrap_or(0),
+        request_problem_information: properties.request_problem_information.unwrap_or(true),
+        inbound_topic_aliases: std::collections::HashMap::new(),
+        outbound_topic_aliases: std::collections::HashMap::new(),
+        next_outbound_alias: 1,
+        connection_seq,
     };
 
     if !parked.read_buf.is_empty() || existing_subscriptions > 0 {
@@ -779,12 +889,8 @@ async fn handshake(
     }
 }
 
-fn send_connack(stream: &mut StdTcpStream, return_code: u8) -> io::Result<()> {
-    let packet = Packet::ConnAck {
-        session_present: false,
-        return_code,
-    };
-    let mut buffer = BytesMut::with_capacity(4);
+fn send_connack(stream: &mut StdTcpStream, packet: Packet) -> io::Result<()> {
+    let mut buffer = BytesMut::with_capacity(16);
     packet.encode(&mut buffer);
     stream.write_all(&buffer)
 }
@@ -852,7 +958,7 @@ fn promote_raw(stream: StdTcpStream, read_buf: BytesMut, generation: u64, config
     });
 }
 
-fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
+fn expire(mut parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
     if suppress_will {
         return;
     }
@@ -870,15 +976,33 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
         return;
     }
 
+    // MQTT 5.0 keep-alive expiry: DISCONNECT 0x8D before the socket
+    // is dropped (best effort; the peer may already be gone).
+    if parked.protocol_version.is_v5() {
+        let packet = Packet::Disconnect {
+            reason_code: reason_code::KEEP_ALIVE_TIMEOUT,
+            properties: Default::default(),
+            protocol_version: ProtocolVersion::Mqtt5,
+        };
+        let mut buffer = BytesMut::with_capacity(8);
+        packet.encode(&mut buffer);
+        let _ = parked.stream.write_all(&buffer);
+    }
+
     // A clean session with no will has nothing to clean up: it was never
     // registered and owns no subscriptions or in-flight state. Dropping the
     // socket is enough, and avoids allocating a Session for every short-lived
     // connection (important for connection-rate workloads).
     if parked.will_message.is_none() {
-        if !parked.clean_session {
+        // Persistence is keyed on the effective expiry alone (see
+        // Session::session_persists): a Clean Start=1 connection
+        // with a positive MQTT 5.0 expiry still persists.
+        let persists = parked.session_expiry_interval > 0;
+        if persists {
             let state = config.state.clone();
             let client_id = parked.client_id;
             let generation = parked.generation;
+            let expiry = parked.session_expiry_interval;
             config.task_tracker.spawn(async move {
                 // Conditional commit: if a newer connection claimed the ID
                 // after the advisory check above, this empty snapshot must
@@ -889,6 +1013,13 @@ fn expire(parked: ParkedSession, config: ParkingConfig, suppress_will: bool) {
                     crate::broker::state::SessionState {
                         clean_session: false,
                         in_flight_messages: Default::default(),
+                        queued_messages: Default::default(),
+                        expires_at_ms: if expiry == u32::MAX {
+                            0
+                        } else {
+                            now_ms().saturating_add(u64::from(expiry) * 1000)
+                        },
+                        session_expiry_interval: expiry,
                     },
                 );
                 state.release_client_generation(&client_id, generation);

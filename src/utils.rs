@@ -11,6 +11,13 @@ pub fn has_wildcards(pattern: &str) -> bool {
 /// - '+' matches a single level
 /// - '#' matches multiple levels (must be last)
 pub fn topic_matches(publish_topic: &str, subscription: &str) -> bool {
+    // Topics beginning with `$` (e.g. $SYS/...) are never matched by a
+    // wildcard-first filter [MQTT-4.7.2-1]; the filter must itself
+    // begin with `$` to match them.
+    if publish_topic.starts_with('$') && subscription.starts_with(['+', '#']) {
+        return false;
+    }
+
     if publish_topic == subscription {
         return true;
     }

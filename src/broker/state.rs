@@ -1,8 +1,43 @@
 use crate::broker::trie::{SubscriberId, TopicTrie};
-use crate::protocol::types::{ClientId, Message, QoS, Topic};
+use crate::protocol::types::{ClientId, Message, QoS, SubscriptionOptions, Topic, now_ms};
 use crate::storage::RetainedStorage;
 use papaya::HashMap;
 use std::collections::HashMap as StdHashMap;
+use std::collections::VecDeque;
+
+/// Topic Alias Maximum advertised to MQTT 5.0 clients in CONNACK:
+/// the broker accepts Topic Aliases 1..=16 on inbound PUBLISH.
+pub const SERVER_TOPIC_ALIAS_MAXIMUM: u16 = 16;
+/// Receive Maximum advertised to MQTT 5.0 clients in CONNACK.
+pub const SERVER_RECEIVE_MAXIMUM: u16 = 1024;
+/// Cap on messages queued for an offline persistent session.
+pub const MAX_OFFLINE_QUEUED_MESSAGES: usize = 8192;
+
+/// Split a shared-subscription filter `$share/<group>/<filter>`
+/// (spec 4.8.2) into `(group, inner filter)`. Returns `None` for
+/// ordinary filters and for malformed shared forms (empty group,
+/// empty inner filter, wildcards in the group name); callers treat
+/// a `$share/`-prefixed filter that returns `None` here as invalid.
+pub fn split_shared_filter(filter: &str) -> Option<(String, String)> {
+    let rest = filter.strip_prefix("$share/")?;
+    let (group, inner) = rest.split_once('/')?;
+    if group.is_empty() || inner.is_empty() || group.contains('+') || group.contains('#') {
+        return None;
+    }
+    Some((group.to_string(), inner.to_string()))
+}
+
+/// One resolved delivery recipient for a publish: the live sender if
+/// the client is connected, plus the subscription options that
+/// govern this delivery (adjusted QoS, retain handling, identifiers).
+#[derive(Clone)]
+pub struct DeliveryTarget {
+    pub client_id: SubscriberId,
+    pub sender: Option<mpsc::Sender<Arc<Message>>>,
+    pub options: SubscriptionOptions,
+    pub subscription_identifiers: Vec<u32>,
+    pub shared_group: Option<String>,
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
@@ -31,6 +66,14 @@ pub struct InFlightMessage {
 pub struct SessionState {
     pub clean_session: bool,
     pub in_flight_messages: StdHashMap<u16, InFlightMessage>,
+    /// QoS 1/2 messages published while a persistent session was
+    /// offline, in publish order, delivered on reconnect.
+    pub queued_messages: VecDeque<Arc<Message>>,
+    /// Session-expiry deadline (unix ms); 0 = never expires
+    /// (MQTT 3.1.1 persistent sessions and 5.0 expiry 0xFFFFFFFF).
+    pub expires_at_ms: u64,
+    /// Effective Session Expiry Interval the session was stored with.
+    pub session_expiry_interval: u32,
 }
 
 impl Default for SessionState {
@@ -38,7 +81,16 @@ impl Default for SessionState {
         Self {
             clean_session: true,
             in_flight_messages: StdHashMap::new(),
+            queued_messages: VecDeque::new(),
+            expires_at_ms: 0,
+            session_expiry_interval: 0,
         }
+    }
+}
+
+impl SessionState {
+    pub fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.expires_at_ms > 0 && now_ms >= self.expires_at_ms
     }
 }
 
@@ -70,6 +122,25 @@ pub struct BrokerState {
     // took over the same client ID.
     client_generations: Arc<Mutex<StdHashMap<ClientId, u64>>>,
     next_client_generation: Arc<AtomicU64>,
+
+    // Per-filter subscription options keyed by (client, raw filter);
+    // raw filters keep their `$share/<group>/` prefix so overlapping
+    // shared and non-shared subscriptions stay distinct. The trie
+    // holds the de-shared inner filter for matching.
+    // Indexed by client so publish routing only touches the
+    // candidate client's own filters, never the whole map.
+    subscription_options:
+        Arc<RwLock<StdHashMap<ClientId, StdHashMap<String, SubscriptionOptions>>>>,
+
+    // Round-robin counters per shared-subscription group name.
+    shared_group_counters: Arc<Mutex<StdHashMap<String, u64>>>,
+
+    // Monotonic connection sequence per client ID plus the
+    // Clean Start flag of that latest connection. The delayed-will
+    // logic uses this to tell whether the client reconnected (and
+    // how) while a Will Delay Interval was running.
+    client_connections: Arc<Mutex<StdHashMap<ClientId, (u64, bool)>>>,
+    next_connection_sequence: Arc<AtomicU64>,
 }
 
 impl BrokerState {
@@ -86,6 +157,10 @@ impl BrokerState {
             subscription_counts: Arc::new(HashMap::new()),
             client_generations: Arc::new(Mutex::new(StdHashMap::new())),
             next_client_generation: Arc::new(AtomicU64::new(1)),
+            subscription_options: Arc::new(RwLock::new(StdHashMap::new())),
+            shared_group_counters: Arc::new(Mutex::new(StdHashMap::new())),
+            client_connections: Arc::new(Mutex::new(StdHashMap::new())),
+            next_connection_sequence: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -196,25 +271,84 @@ impl BrokerState {
         self.lock_generations().get(client_id).copied() == Some(generation)
     }
 
-    pub fn add_subscription(&self, topic: Topic, client_id: ClientId) -> bool {
-        // Hold the subscriptions write lock across the trie update and the
-        // count update so the two cannot diverge under a concurrent
-        // same-client-ID takeover interleaving.
-        let mut subscriptions = rw_write(&self.subscriptions);
-        let added = subscriptions.insert(&topic, &client_id);
-        if added {
+    /// Insert (or update) a subscription: trie entry for the inner
+    /// filter plus the stored options under the raw filter. Assumes
+    /// the subscriptions write lock is held. Returns `true` when the
+    /// raw filter is new for this client.
+    fn insert_subscription_locked(
+        &self,
+        subscriptions: &mut TopicTrie,
+        raw_filter: &str,
+        client_id: &ClientId,
+        options: SubscriptionOptions,
+    ) -> bool {
+        let inner = split_shared_filter(raw_filter)
+            .map(|(_, inner)| inner)
+            .unwrap_or_else(|| raw_filter.to_string());
+        subscriptions.insert(&inner, client_id);
+        let mut stored = rw_write(&self.subscription_options);
+        let per_client = stored.entry(client_id.clone()).or_default();
+        let is_new = !per_client.contains_key(raw_filter);
+        per_client.insert(raw_filter.to_string(), options);
+        drop(stored);
+        if is_new {
             let counts = self.subscription_counts.pin();
-            let count = counts.get(&client_id).copied().unwrap_or(0) + 1;
-            counts.insert(client_id, count);
+            let count = counts.get(client_id).copied().unwrap_or(0) + 1;
+            counts.insert(client_id.clone(), count);
         }
-        drop(subscriptions);
-        added
+        is_new
     }
 
-    pub fn remove_subscription(&self, topic: &Topic, client_id: &ClientId) -> bool {
-        let mut subscriptions = rw_write(&self.subscriptions);
-        let removed = subscriptions.remove(topic, client_id);
-        if removed {
+    /// Remove one subscription's options/trie entry. Assumes the
+    /// subscriptions write lock is held. Returns `true` if a stored
+    /// subscription existed.
+    fn remove_subscription_locked(
+        &self,
+        subscriptions: &mut TopicTrie,
+        raw_filter: &str,
+        client_id: &ClientId,
+    ) -> bool {
+        let inner = split_shared_filter(raw_filter)
+            .map(|(_, inner)| inner)
+            .unwrap_or_else(|| raw_filter.to_string());
+        let removed_opt = {
+            let mut stored = rw_write(&self.subscription_options);
+            let removed = stored
+                .get_mut(client_id)
+                .is_some_and(|per_client| per_client.remove(raw_filter).is_some());
+            if removed
+                && stored
+                    .get(client_id)
+                    .is_some_and(|per_client| per_client.is_empty())
+            {
+                stored.remove(client_id);
+            }
+            removed
+        };
+        let removed_trie = subscriptions.remove(&inner, client_id);
+        if !removed_opt && !removed_trie {
+            return false;
+        }
+        // Another filter of this client may still cover the same
+        // inner topic (overlapping shared groups): keep the trie
+        // entry alive for it.
+        if removed_trie {
+            let still_covered = {
+                let stored = rw_read(&self.subscription_options);
+                stored.get(client_id).is_some_and(|per_client| {
+                    per_client.keys().any(|f| {
+                        split_shared_filter(f)
+                            .map(|(_, i)| i)
+                            .unwrap_or_else(|| f.clone())
+                            == inner
+                    })
+                })
+            };
+            if still_covered {
+                subscriptions.insert(&inner, client_id);
+            }
+        }
+        if removed_opt {
             let counts = self.subscription_counts.pin();
             let count = counts.get(client_id).copied().unwrap_or(0);
             if count <= 1 {
@@ -223,8 +357,65 @@ impl BrokerState {
                 counts.insert(client_id.clone(), count - 1);
             }
         }
+        removed_opt || removed_trie
+    }
+
+    fn clear_subscription_options_for(&self, client_id: &ClientId) {
+        let mut stored = rw_write(&self.subscription_options);
+        stored.remove(client_id);
+    }
+
+    pub fn add_subscription(&self, topic: Topic, client_id: ClientId) -> bool {
+        // Hold the subscriptions write lock across the trie update and the
+        // count update so the two cannot diverge under a concurrent
+        // same-client-ID takeover interleaving.
+        let mut subscriptions = rw_write(&self.subscriptions);
+        let added = self.insert_subscription_locked(
+            &mut subscriptions,
+            &topic,
+            &client_id,
+            SubscriptionOptions::default(),
+        );
+        drop(subscriptions);
+        added
+    }
+
+    /// Like `add_subscription`, with explicit MQTT 5.0 subscription
+    /// options (QoS, No Local, Retain As Published, Retain Handling,
+    /// Subscription Identifier) stored for delivery-time decisions.
+    pub fn add_subscription_with_options(
+        &self,
+        topic: Topic,
+        client_id: ClientId,
+        options: SubscriptionOptions,
+    ) -> bool {
+        let mut subscriptions = rw_write(&self.subscriptions);
+        let added =
+            self.insert_subscription_locked(&mut subscriptions, &topic, &client_id, options);
+        drop(subscriptions);
+        added
+    }
+
+    pub fn remove_subscription(&self, topic: &Topic, client_id: &ClientId) -> bool {
+        let mut subscriptions = rw_write(&self.subscriptions);
+        let removed = self.remove_subscription_locked(&mut subscriptions, topic, client_id);
         drop(subscriptions);
         removed
+    }
+
+    /// Snapshot of one client's stored subscriptions as
+    /// `(raw filter, options)` pairs.
+    pub fn client_subscriptions(&self, client_id: &str) -> Vec<(String, SubscriptionOptions)> {
+        let stored = rw_read(&self.subscription_options);
+        stored
+            .get(client_id)
+            .map(|per_client| {
+                per_client
+                    .iter()
+                    .map(|(f, o)| (f.clone(), *o))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
     }
 
     pub fn subscription_count(&self, client_id: &str) -> usize {
@@ -243,10 +434,12 @@ impl BrokerState {
         // the trie clear and the count removal and be stranded in the trie.
         let mut subscriptions = rw_write(&self.subscriptions);
         if self.subscription_count(client_id) == 0 {
+            self.clear_subscription_options_for(client_id);
             return;
         }
         subscriptions.remove_all(client_id);
         self.subscription_counts.pin().remove(client_id);
+        self.clear_subscription_options_for(client_id);
         drop(subscriptions);
     }
 
@@ -264,12 +457,30 @@ impl BrokerState {
         if !self.client_generation_is_current(&client_id, generation) {
             return false;
         }
-        let added = subscriptions.insert(&topic, &client_id);
-        if added {
-            let counts = self.subscription_counts.pin();
-            let count = counts.get(&client_id).copied().unwrap_or(0) + 1;
-            counts.insert(client_id, count);
+        let added = self.insert_subscription_locked(
+            &mut subscriptions,
+            &topic,
+            &client_id,
+            SubscriptionOptions::default(),
+        );
+        drop(subscriptions);
+        added
+    }
+
+    /// Like `add_subscription_if_current`, with explicit options.
+    pub fn add_subscription_with_options_if_current(
+        &self,
+        topic: Topic,
+        client_id: ClientId,
+        options: SubscriptionOptions,
+        generation: u64,
+    ) -> bool {
+        let mut subscriptions = rw_write(&self.subscriptions);
+        if !self.client_generation_is_current(&client_id, generation) {
+            return false;
         }
+        let added =
+            self.insert_subscription_locked(&mut subscriptions, &topic, &client_id, options);
         drop(subscriptions);
         added
     }
@@ -286,16 +497,7 @@ impl BrokerState {
         if !self.client_generation_is_current(client_id, generation) {
             return false;
         }
-        let removed = subscriptions.remove(topic, client_id);
-        if removed {
-            let counts = self.subscription_counts.pin();
-            let count = counts.get(client_id).copied().unwrap_or(0);
-            if count <= 1 {
-                counts.remove(client_id);
-            } else {
-                counts.insert(client_id.clone(), count - 1);
-            }
-        }
+        let removed = self.remove_subscription_locked(&mut subscriptions, topic, client_id);
         drop(subscriptions);
         removed
     }
@@ -317,11 +519,22 @@ impl BrokerState {
         }
         subscriptions.remove_all(client_id);
         self.subscription_counts.pin().remove(client_id);
+        self.clear_subscription_options_for(client_id);
         drop(subscriptions);
         true
     }
 
     pub async fn store_retained(&self, topic: Arc<str>, message: Arc<Message>) {
+        // Retained copies never carry delivery-scoped properties.
+        let message = if message.properties.topic_alias.is_some()
+            || !message.properties.subscription_identifiers.is_empty()
+        {
+            let mut stripped = (*message).clone();
+            stripped.properties.strip_delivery_fields();
+            Arc::new(stripped)
+        } else {
+            message
+        };
         let _ = self.retained_storage.store_retained(topic, message).await;
     }
 
@@ -372,6 +585,288 @@ impl BrokerState {
             }
         }
         targets
+    }
+
+    /// Resolve delivery targets for one publish (spec 3.8.4 / 4.8):
+    /// overlapping non-shared subscriptions collapse to one copy at
+    /// the highest granted QoS among eligible filters (No Local
+    /// filters of the publisher itself are ineligible), carrying all
+    /// matching Subscription Identifiers. Shared subscriptions are
+    /// selected independently per distinct (ShareName, filter) pair
+    /// — each delivers to exactly one member (round-robin) — and a
+    /// client's ordinary subscription never suppresses its shared
+    /// memberships. The `$`
+    /// wildcard rule (4.7.2) is applied on the stored filters, so a
+    /// trie hit from a wildcard-first filter never delivers `$...`
+    /// topics. Clients with no live sender are returned with
+    /// `sender: None` for offline queueing decisions by the caller.
+    #[allow(clippy::type_complexity)] // (group, inner) -> per-client match entries
+    pub fn matching_delivery_targets(
+        &self,
+        topic: &str,
+        publisher_id: Option<&str>,
+    ) -> Vec<DeliveryTarget> {
+        let candidate_ids = {
+            let subscriptions = rw_read(&self.subscriptions);
+            subscriptions.find_matching(topic)
+        };
+        if candidate_ids.is_empty() {
+            return Vec::new();
+        }
+
+        // Snapshot this publish's matching filters per candidate.
+        let stored = rw_read(&self.subscription_options);
+        let clients = self.clients.pin();
+
+        let mut targets: Vec<DeliveryTarget> = Vec::new();
+        // Keyed by (ShareName, inner filter): distinct shared
+        // subscriptions that happen to share a group name still
+        // select (and deliver) independently (4.8.2).
+        let mut shared_groups: StdHashMap<(String, String), Vec<DeliveryTarget>> =
+            StdHashMap::new();
+
+        let mut sorted_candidates = candidate_ids;
+        sorted_candidates.sort_unstable();
+        sorted_candidates.dedup();
+
+        for client_id in sorted_candidates {
+            let mut own_filters: Vec<(String, SubscriptionOptions)> = stored
+                .get(client_id.as_ref())
+                .map(|per_client| {
+                    per_client
+                        .iter()
+                        .map(|(f, o)| (f.clone(), *o))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            own_filters.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let all_entries_exist = !own_filters.is_empty();
+            // Legacy fallback: a trie entry with no stored options
+            // (direct trie manipulation) behaves as a default sub.
+            let matches: Vec<(Option<String>, String, SubscriptionOptions)> = if all_entries_exist {
+                own_filters
+                    .iter()
+                    .filter_map(|(raw, opts)| {
+                        let (group, inner) = split_shared_filter(raw)
+                            .map(|(g, inner)| (Some(g), inner))
+                            .unwrap_or_else(|| (None, raw.clone()));
+                        if crate::utils::topic_matches(topic, &inner) {
+                            Some((group, inner, *opts))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![(None, topic.to_string(), SubscriptionOptions::default())]
+            };
+            if matches.is_empty() {
+                continue;
+            }
+
+            let sender = clients.get(client_id.as_ref()).cloned();
+            let ids_of = |subs: &[(Option<String>, String, SubscriptionOptions)]| -> Vec<u32> {
+                let mut ids: Vec<u32> = subs
+                    .iter()
+                    .filter_map(|(_, _, o)| o.subscription_identifier)
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            };
+            let best_of = |subs: &[(Option<String>, String, SubscriptionOptions)]| {
+                subs.iter()
+                    .max_by_key(|(_, _, o)| o.qos as u8)
+                    .map(|(_, _, o)| *o)
+                    .unwrap_or_default()
+            };
+
+            let non_shared: Vec<_> = matches
+                .iter()
+                .filter(|(g, _, _)| g.is_none())
+                .cloned()
+                .collect();
+            let eligible: Vec<_> = non_shared
+                .iter()
+                .filter(|(_, _, o)| !(o.no_local && publisher_id == Some(client_id.as_ref())))
+                .cloned()
+                .collect();
+            if !eligible.is_empty() {
+                targets.push(DeliveryTarget {
+                    client_id: Arc::clone(&client_id),
+                    sender: sender.clone(),
+                    options: best_of(&eligible),
+                    subscription_identifiers: ids_of(&eligible),
+                    shared_group: None,
+                });
+            }
+
+            // Shared memberships are independent of the ordinary
+            // subscription above: group by (ShareName, inner filter).
+            let mut by_shared: StdHashMap<
+                (String, String),
+                Vec<(Option<String>, String, SubscriptionOptions)>,
+            > = StdHashMap::new();
+            for entry in matches {
+                if let Some(group) = &entry.0 {
+                    by_shared
+                        .entry((group.clone(), entry.1.clone()))
+                        .or_default()
+                        .push(entry);
+                }
+            }
+            for ((group, inner), subs) in by_shared {
+                shared_groups
+                    .entry((group, inner))
+                    .or_default()
+                    .push(DeliveryTarget {
+                        client_id: Arc::clone(&client_id),
+                        sender: sender.clone(),
+                        options: best_of(&subs),
+                        subscription_identifiers: ids_of(&subs),
+                        shared_group: None,
+                    });
+            }
+        }
+        drop(stored);
+        drop(clients);
+
+        // One member per distinct shared subscription, round-robin
+        // across publishes.
+        let mut group_keys: Vec<(String, String)> = shared_groups.keys().cloned().collect();
+        group_keys.sort_unstable();
+        for (group, inner) in group_keys {
+            let counter_key = format!("{group}\u{0}{inner}");
+            let mut members = shared_groups
+                .remove(&(group.clone(), inner))
+                .unwrap_or_default();
+            members.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+            if members.is_empty() {
+                continue;
+            }
+            let counter = {
+                let mut counters = match self.shared_group_counters.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let entry = counters.entry(counter_key).or_insert(0);
+                let value = *entry;
+                *entry = entry.wrapping_add(1);
+                value
+            };
+            let mut chosen = members[(counter as usize) % members.len()].clone();
+            chosen.shared_group = Some(group);
+            targets.push(chosen);
+        }
+
+        targets
+    }
+
+    /// Note a new network connection for `client_id`. Returns the
+    /// connection sequence number; `connection_clean_start_since`
+    /// compares later sequences against it.
+    pub fn note_new_connection(&self, client_id: &ClientId, clean_start: bool) -> u64 {
+        let sequence = self.next_connection_sequence.fetch_add(1, Ordering::SeqCst);
+        let mut connections = match self.client_connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        connections.insert(client_id.clone(), (sequence, clean_start));
+        sequence
+    }
+
+    /// If a connection newer than `sequence` has been noted for this
+    /// client, returns that connection's Clean Start flag.
+    pub fn connection_clean_start_since(&self, client_id: &str, sequence: u64) -> Option<bool> {
+        let connections = self
+            .client_connections
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (latest_seq, clean_start) = connections.get(client_id)?;
+        (*latest_seq > sequence).then_some(*clean_start)
+    }
+
+    /// Queue a message for a disconnected persistent session.
+    /// Returns false when there is no live (unexpired) session to
+    /// queue into or the queue is at its cap.
+    pub fn enqueue_offline_message(&self, client_id: &str, message: Arc<Message>) -> bool {
+        if self.prune_expired_session(client_id) {
+            return false;
+        }
+        let mut sessions = rw_write(&self.sessions);
+        let Some(session) = sessions.get_mut(client_id) else {
+            return false;
+        };
+        if session.queued_messages.len() >= MAX_OFFLINE_QUEUED_MESSAGES {
+            return false;
+        }
+        session.queued_messages.push_back(message);
+        true
+    }
+
+    /// Remove a session (and its subscriptions) if its Session
+    /// Expiry deadline has passed. Returns whether it pruned.
+    pub fn prune_expired_session(&self, client_id: &str) -> bool {
+        let expired = {
+            let sessions = rw_read(&self.sessions);
+            sessions
+                .get(client_id)
+                .is_some_and(|s| s.is_expired_at(now_ms()))
+        };
+        if !expired {
+            return false;
+        }
+        self.remove_client_subscriptions(&client_id.to_string());
+        let mut sessions = rw_write(&self.sessions);
+        sessions.remove(client_id).is_some()
+    }
+
+    /// Prune every expired session; returns how many were removed.
+    pub fn prune_expired_sessions(&self) -> usize {
+        let ids: Vec<ClientId> = {
+            let sessions = rw_read(&self.sessions);
+            sessions.keys().cloned().collect()
+        };
+        ids.iter()
+            .filter(|id| self.prune_expired_session(id))
+            .count()
+    }
+
+    /// Remove and return a stored session state (consumed on
+    /// reconnect so it can be rebuilt by the new connection).
+    pub fn take_session_state(&self, client_id: &ClientId) -> Option<SessionState> {
+        let mut sessions = rw_write(&self.sessions);
+        sessions.remove(client_id)
+    }
+
+    pub fn remove_session_state(&self, client_id: &ClientId) {
+        let mut sessions = rw_write(&self.sessions);
+        sessions.remove(client_id);
+    }
+
+    /// Remove a stored session state only while `generation` still
+    /// owns `client_id` (atomically, under the subscriptions write
+    /// lock that generation claims exclude themselves from via the
+    /// read lock). A stale cleanup must not delete its successor's
+    /// in-flight state. `None` generation means unconditional
+    /// (legacy/manual sessions). Returns whether removal was allowed.
+    pub fn remove_session_state_if_current(
+        &self,
+        client_id: &ClientId,
+        generation: Option<u64>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            self.remove_session_state(client_id);
+            return true;
+        };
+        let _subscriptions = rw_write(&self.subscriptions);
+        if !self.client_generation_is_current(client_id, generation) {
+            return false;
+        }
+        let mut sessions = rw_write(&self.sessions);
+        sessions.remove(client_id);
+        true
     }
 
     pub fn get_session_state(&self, client_id: &ClientId) -> Option<SessionState> {
@@ -544,6 +1039,8 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: true,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         state.store_retained(Arc::from("test/topic"), message).await;
     }
@@ -567,6 +1064,9 @@ mod tests {
         let session_state = SessionState {
             clean_session: true,
             in_flight_messages: StdHashMap::new(),
+            queued_messages: Default::default(),
+            expires_at_ms: 0,
+            session_expiry_interval: 0,
         };
         state.store_session_state("test_client".to_string(), session_state);
 
@@ -582,6 +1082,8 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         let msg_clone = Arc::clone(&message);
@@ -599,6 +1101,9 @@ mod tests {
         let session_state = SessionState {
             clean_session: false,
             in_flight_messages,
+            queued_messages: Default::default(),
+            expires_at_ms: 0,
+            session_expiry_interval: 0,
         };
         state.store_session_state("test_client".to_string(), session_state);
 
@@ -622,6 +1127,8 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         state.add_in_flight_message(&"test_client".to_string(), 1, message, QoS::AtLeastOnce);
 
@@ -638,6 +1145,8 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         state.add_in_flight_message(&"test_client".to_string(), 1, message, QoS::AtLeastOnce);
         state.remove_in_flight_message(&"test_client".to_string(), 1);
@@ -749,6 +1258,9 @@ mod tests {
         let stale = SessionState {
             clean_session: false,
             in_flight_messages: StdHashMap::new(),
+            queued_messages: Default::default(),
+            expires_at_ms: 0,
+            session_expiry_interval: 0,
         };
         assert!(!state.store_session_state_if_current(client.clone(), Some(gen1), stale));
         assert!(state.get_session_state(&client).is_none());
@@ -756,6 +1268,9 @@ mod tests {
         let current = SessionState {
             clean_session: false,
             in_flight_messages: StdHashMap::new(),
+            queued_messages: Default::default(),
+            expires_at_ms: 0,
+            session_expiry_interval: 0,
         };
         assert!(state.store_session_state_if_current(client.clone(), Some(gen2), current));
         assert!(state.get_session_state(&client).is_some());

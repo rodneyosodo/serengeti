@@ -1,36 +1,231 @@
 ---
 title: Protocol Support
-description: MQTT 3.1.1 implementation details
+description: MQTT 3.1.1 and MQTT 5.0 implementation details
 ---
 
 ## Overview
 
-Serengeti implements the MQTT 3.1.1 protocol specification with comprehensive validation and all required packet types.
+Serengeti implements both MQTT 3.1.1 and MQTT 5.0
+([OASIS Standard](https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html))
+on the same listener (default port 1883). The version is negotiated per
+connection by the CONNECT Protocol Level byte (4 = 3.1.1, 5 = 5.0); each
+connection then speaks its negotiated version for its whole lifetime, so
+3.1.1 and 5.0 clients can share one broker.
 
-Supports all three QoS levels, retained messages, and topic wildcards.
+Unsupported protocol levels are answered with a CONNACK Reason Code
+`0x84` (Unsupported Protocol Version) in MQTT 5.0 format, then the
+connection is closed.
+
+Quick check with mosquitto:
+
+```bash
+mosquitto_sub -h localhost -V mqttv5 -t "test/topic" -v
+mosquitto_pub -h localhost -V mqttv5 -t "test/topic" -m "Hello" -q 1
+```
 
 ---
 
 ## Packet Types
 
-Full implementation of all MQTT 3.1.1 packet types.
+All MQTT 5.0 packet types are implemented, including AUTH (decoded and
+answered per section 3.15; see Enhanced Authentication below).
 
-| Packet Type | Description                   |
-| ----------- | ----------------------------- |
-| CONNECT     | Client connection initiation  |
-| CONNACK     | Connection acknowledgment     |
-| PUBLISH     | Message publication           |
-| PUBACK      | QoS 1 acknowledgment          |
-| PUBREC      | QoS 2 acknowledgment          |
-| PUBREL      | QoS 2 release                 |
-| PUBCOMP     | QoS 2 completion              |
-| SUBSCRIBE   | Topic subscription            |
-| SUBACK      | Subscription acknowledgment   |
-| UNSUBSCRIBE | Topic unsubscription          |
-| UNSUBACK    | Unsubscription acknowledgment |
-| PINGREQ     | Keep-alive request            |
-| PINGRESP    | Keep-alive response           |
-| DISCONNECT  | Client disconnection          |
+| Packet Type | Description                                 |
+| ----------- | ------------------------------------------- |
+| CONNECT     | Client connection initiation                |
+| CONNACK     | Connection acknowledgment                   |
+| PUBLISH     | Message publication                         |
+| PUBACK      | QoS 1 acknowledgment                        |
+| PUBREC      | QoS 2 acknowledgment                        |
+| PUBREL      | QoS 2 release                               |
+| PUBCOMP     | QoS 2 completion                            |
+| SUBSCRIBE   | Topic subscription                          |
+| SUBACK      | Subscription acknowledgment                 |
+| UNSUBSCRIBE | Topic unsubscription                        |
+| UNSUBACK    | Unsubscription acknowledgment               |
+| PINGREQ     | Keep-alive request                          |
+| PINGRESP    | Keep-alive response                         |
+| DISCONNECT  | Client disconnection                        |
+| AUTH        | Enhanced-authentication exchange (5.0 only) |
+
+MQTT 3.1.1 connections use the original wire formats (return codes
+instead of reason codes, no properties); MQTT 5.0 connections use
+reason codes and properties throughout.
+
+---
+
+## MQTT 5.0 Properties
+
+Properties are name/value metadata carried on most packets (spec
+section 2.2.2). The broker parses and validates them per packet:
+unknown identifiers, properties that are not allowed on the packet,
+duplicated single-occurrence properties, and invalid values
+(Receive Maximum 0, Maximum Packet Size 0, Topic Alias 0,
+Subscription Identifier 0, ...) are protocol errors answered with a
+DISCONNECT (Reason Code `0x82`, or `0x81` for malformed packets).
+
+Negotiated at CONNECT/CONNACK:
+
+| Property                     | Behaviour                                                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session Expiry Interval      | Honoured; see Sessions below                                                                                                                                  |
+| Receive Maximum              | Broker advertises 1024 and honours the client's value for outbound QoS 1/2 flow control                                                                       |
+| Maximum Packet Size          | Broker advertises its read-buffer ceiling (default 10 MiB) and honours the client's value outbound (DISCONNECT `0x95` instead of sending an oversized packet) |
+| Topic Alias Maximum          | Broker accepts inbound aliases 1-16 and assigns outbound aliases up to the client's advertised maximum                                                        |
+| Request Response Information | When 1, CONNACK carries Response Information                                                                                                                  |
+| Request Problem Information  | Accepted; acknowledgement packets never carry Reason String/User Property                                                                                     |
+| Authentication Method/Data   | Presence is rejected with CONNACK `0x8C` (no enhanced auth)                                                                                                   |
+| User Property                | Accepted on CONNECT                                                                                                                                           |
+
+Carried on forwarded PUBLISH messages (pass-through): Payload Format
+Indicator, Content Type, Response Topic, Correlation Data and User
+Property. Message Expiry Interval and Subscription Identifier are
+rewritten per delivery (remaining validity / matching subscriptions).
+
+---
+
+## Reason Codes
+
+MQTT 5.0 replaces return codes with Reason Codes (spec section 2.4).
+Examples implemented by the broker: CONNACK `0x85` (identifier not
+valid), `0x86` (bad user name or password), `0x87` (not authorized),
+`0x8C` (bad authentication method), `0x84` (unsupported protocol
+version); SUBACK `0x8F` (topic filter invalid) and `0x87`;
+UNSUBACK `0x11` (no subscription existed); PUBACK/PUBREC `0x87`/`0x99`
+for unauthorized or payload-format-invalid publishes; DISCONNECT
+`0x94` (topic alias invalid), `0x93` (receive maximum exceeded),
+`0x95` (packet too large), `0x8D` (keep alive timeout, when the
+broker closes a timed-out connection).
+
+---
+
+## Sessions: Clean Start and Session Expiry
+
+MQTT 5.0 replaces Clean Session with Clean Start plus a Session
+Expiry Interval (CONNECT property, default 0):
+
+- **Clean Start = 1**: any prior session for the ClientID is discarded.
+- **Clean Start = 0, expiry 0**: the session ends when the network
+  connection closes (like a clean 3.1.1 session).
+- **Clean Start = 0, expiry > 0** (or `0xFFFFFFFF`, never expires):
+  subscriptions, in-flight QoS 1/2 messages and messages published
+  while offline are retained until the expiry passes. QoS 1/2
+  messages published while the client is offline are queued (up to 8192) and delivered after the CONNACK on reconnect; Session Present
+  is set in CONNACK when a prior session existed.
+- A graceful DISCONNECT may carry a Session Expiry Interval that
+  shortens (never extends from zero) the CONNECT value.
+
+MQTT 3.1.1 Clean Session = 0 keeps the previous behaviour (no expiry).
+
+Expired sessions are pruned lazily on reconnect and on publish
+routing.
+
+---
+
+## Subscription Options
+
+MQTT 5.0 SUBSCRIBE carries an options byte per filter and an optional
+Subscription Identifier property:
+
+- **Maximum QoS** (bits 0-1): delivery QoS is the lesser of the
+  published QoS and the granted QoS. The value 3 is a protocol error.
+- **No Local** (bit 2): the publisher does not receive its own
+  messages back. Setting it on a shared subscription is a protocol
+  error.
+- **Retain As Published** (bit 3): forwarded live messages keep the
+  published RETAIN flag (otherwise live forwards have RETAIN=0;
+  retained messages sent at subscribe time always have RETAIN=1).
+- **Retain Handling** (bits 4-5): 0 = send retained at subscribe
+  time (default), 1 = send retained only for a new subscription,
+  2 = never send retained at subscribe time. Value 3 is a protocol
+  error.
+- **Subscription Identifier** (property): echoed on matching
+  forwarded PUBLISH packets; overlapping subscriptions collapse to a
+  single copy carrying all matching identifiers.
+
+Reserved option bits (6-7) set are a protocol error. Overlapping
+subscriptions deliver one copy at the highest granted QoS.
+
+### Shared subscriptions
+
+Filters of the form `$share/<group>/<filter>` are supported: each
+matching message is delivered to exactly one group member,
+round-robin per group. CONNACK advertises Shared Subscription
+Available = 1 (alongside Wildcard Subscription Available = 1 and
+Subscription Identifiers Available = 1).
+
+### Topics beginning with `$`
+
+Per spec 4.7.2, a wildcard-first filter (`#` or `+...`) never matches
+a topic beginning with `$` (such as `$SYS/...`); the filter must
+begin with `$` itself. This applies to live delivery and retained
+messages.
+
+---
+
+## Topic Aliases
+
+Topic Aliases (3.3.2.3.4) shorten repeated PUBLISH topic names:
+
+- The broker advertises Topic Alias Maximum 16 in CONNACK and accepts
+  inbound aliases 1-16. A PUBLISH with a non-empty topic and an alias
+  binds the alias; later PUBLISH packets may send an empty topic with
+  the alias. Unknown bindings or aliases above the maximum are
+  answered with DISCONNECT `0x94` (Topic Alias Invalid).
+- If the client advertises a Topic Alias Maximum in CONNECT, the
+  broker assigns outbound aliases per topic (reused for repeat
+  deliveries, empty topic on the wire).
+
+---
+
+## Message Expiry, Flow Control and Packet Size
+
+- **Message Expiry Interval** (PUBLISH property): the broker stamps
+  receipt time and drops messages whose interval has elapsed before
+  delivery (live, queued offline, or retained). Retained deliveries
+  rewrite the interval to the remaining validity.
+- **Receive Maximum**: the broker never sends more unacknowledged
+  QoS 1/2 PUBLISH packets than the client advertised; excess
+  deliveries are held (in a bounded queue of 8192; beyond that,
+  excess deliveries are dropped with a warning) and flushed as
+  acknowledgements arrive. Held messages that pass their Message
+  Expiry while waiting are dropped at flush time. The
+  broker likewise disconnects (`0x93`) a client that exceeds the
+  advertised inbound Receive Maximum on held QoS 2 messages.
+- **Maximum Packet Size**: packets larger than the advertised
+  maximum are answered with DISCONNECT `0x95` (inbound) or withheld
+  with the same disconnect (outbound).
+
+---
+
+## Last Will Testament
+
+Specified in CONNECT with topic, payload, QoS and retain, plus
+MQTT 5.0 Will Properties: Will Delay Interval, Payload Format
+Indicator, Message Expiry Interval, Content Type, Response Topic,
+Correlation Data and User Property (all carried onto the published
+will message).
+
+With a positive Will Delay Interval the will is published when the
+delay passes or the session ends (Session Expiry), whichever comes
+first (spec 3.1.3.2.2) — so with Session Expiry 0 the will is
+published immediately on ungraceful disconnect, and within a
+persistent session it waits at most the remaining session lifetime.
+Reconnecting with Clean Start = 0 inside the delay window cancels
+the will. A will whose Message Expiry Interval is shorter than the
+effective delay expires unpublished. Wills are never published after
+a graceful DISCONNECT or during broker shutdown.
+
+---
+
+## Enhanced Authentication
+
+MQTT 5.0 enhanced authentication (AUTH packet exchange, spec 4.12)
+is **decoded but not supported**: a CONNECT carrying an
+Authentication Method is rejected with CONNACK `0x8C`, and an AUTH
+packet outside an exchange is a protocol error (DISCONNECT `0x82`).
+Username/password authentication (see Authentication docs) works
+identically for 3.1.1 and 5.0 clients.
 
 ---
 
@@ -62,189 +257,115 @@ Use case: Financial transactions where duplicate delivery is unacceptable.
 
 ## Topic Wildcards
 
-Flexible subscription patterns using wildcards.
-
-Use `+` to match a single topic level:
+Use `+` to match a single topic level and `#` to match multiple
+levels:
 
 ```bash
 mosquitto_sub -t "home/+/temp" -v
 # Matches: home/kitchen/temp, home/bedroom/temp
 # Does not match: home/kitchen/temp/status
-```
 
-Use `#` to match multiple topic levels:
-
-```bash
 mosquitto_sub -t "sensors/#" -v
-# Matches: sensors/temp, sensors/humidity/room1, sensors/data/multi/level
+# Matches: sensors/temp, sensors/humidity/room1
 ```
 
 ---
 
 ## Retained Messages
 
-Brokers store the last message on a topic for new subscribers.
-
-Publish a retained message:
+Brokers store the last retained message on a topic for new
+subscribers (subject to Retain Handling above, and to Message Expiry
+when set). Publish a retained message:
 
 ```bash
 mosquitto_pub -h localhost -t "config/setting" -m "value" -r
 ```
 
-New subscribers immediately receive the retained message:
-
-```bash
-mosquitto_sub -h localhost -t "config/setting" -v
-# Output: config/setting value
-```
-
-Clear retained messages by publishing empty payload with retain flag:
+Clear retained messages by publishing an empty payload with the
+retain flag:
 
 ```bash
 mosquitto_pub -h localhost -t "config/setting" -m "" -r
 ```
 
+Retained MQTT 5.0 properties (content type, response topic,
+correlation data, user properties, payload format, message expiry)
+are stored with the message in both storage backends and replayed
+to subscribers.
+
 ---
 
 ## Client ID Validation
 
-Client IDs must be 1-23 characters per MQTT 3.1 specification.
-
-Empty client IDs are allowed with clean session enabled. Server generates a UUID v7 for empty client IDs.
-
-Invalid client IDs with persistent sessions receive CONNACK return code 2.
+- **MQTT 3.1.1**: 1-23 characters when Clean Session is 0; empty is
+  allowed with Clean Session = 1 (server assigns a UUID v7).
+  Violations receive CONNACK return code 2.
+- **MQTT 5.0**: any UTF-8 string up to 65,535 bytes. An empty ID with
+  Clean Start = 1 is assigned by the server and returned in the
+  Assigned Client Identifier CONNACK property; an empty ID with
+  Clean Start = 0 is rejected with Reason Code `0x85`.
 
 ---
 
 ## Topic Name Validation
 
-Topic names must be 1-32767 characters without wildcards or double slashes.
-
-Publish topics cannot contain `+` or `#` wildcards. Topics with double slashes (`//`) are rejected.
-
-Invalid topic names return MalformedPacket error.
-
----
-
-## Last Will Testament
-
-Clients specify a message to be published if they disconnect unexpectedly.
-
-Specified in the CONNECT packet with topic, message, QoS, and retain flag. Will is executed when session terminates without sending DISCONNECT packet.
-
-Will messages are not executed when broker receives DISCONNECT or during graceful shutdown.
+Topic names must be 1-32767 bytes without wildcards; Serengeti also
+rejects empty levels (`//`), preserving its long-standing behaviour.
+MQTT 5.0 strings additionally reject U+0000 and the disallowed
+control/non-character code points (spec 1.5.4).
 
 ---
 
-## UTF-8 Encoding
+## UTF-8 Encoding and Variable Byte Integers
 
-All string fields use UTF-8 encoding as specified in MQTT 3.1.1.
-
----
-
-## Variable Length Encoding
-
-Remaining length field uses variable byte integer encoding up to 4 bytes.
-
-Supports messages up to 268,435,455 bytes in size.
-
-### 1 Byte
-
-Remaining length = 0-127
-
-Single byte encoding
-
-### 2 Bytes
-
-Remaining length = 128-16383
-
-Two bytes with continuation bit
-
-### 3 Bytes
-
-Remaining length = 16384-2097151
-
-Three bytes with continuation bits
-
-### 4 Bytes
-
-Remaining length = 2097152-268435455
-
-Four bytes with continuation bits (maximum)
-
----
-
-## Connect Flags
-
-CONNECT packet flags control connection behavior.
-
-| Flag          | Description                         |
-| ------------- | ----------------------------------- |
-| Clean session | Start with clean session state      |
-| Will flag     | Last will testament message present |
-| Will QoS      | QoS level for will message          |
-| Will retain   | Retain flag for will message        |
-| Username      | Username present in payload         |
-| Password      | Password present in payload         |
-
----
-
-## Return Codes
-
-CONNACK return codes indicate connection status.
-
-| Code | Description                                       |
-| ---- | ------------------------------------------------- |
-| 0    | Connection accepted                               |
-| 1    | Connection refused, unacceptable protocol version |
-| 2    | Connection refused, identifier rejected           |
-| 3    | Connection refused, server unavailable            |
-| 4    | Connection refused, bad username or password      |
-| 5    | Connection refused, not authorized                |
+All string fields use UTF-8 encoding. Remaining Length and property
+blocks use the Variable Byte Integer encoding (up to 4 bytes),
+supporting packets up to 268,435,455 bytes.
 
 ---
 
 ## Keep-Alive
 
-Keep-alive interval maintains the connection.
-
-Clients send PINGREQ if no other packets sent within the keep-alive period.
-
-Broker responds with PINGRESP to keep connection alive.
-
-Broker monitors keepalive timeout at 1.5x the keep-alive interval. Client disconnected if no packets received within timeout window.
-
-Zero keep-alive disables timeout monitoring.
+Clients send PINGREQ if no other packets are sent within the
+keep-alive period; the broker answers PINGRESP and disconnects
+clients silent for 1.5x the interval. Zero disables the timeout.
+MQTT 5.0 timeouts are closed with DISCONNECT `0x8D` where the
+connection is still writable.
 
 ---
 
-## Session Persistence
+## Client examples
 
-Clients can maintain session state across reconnections using clean session flag.
+```bash
+# mosquitto (MQTT 5.0)
+mosquitto_sub -h localhost -V mqttv5 -t "sensors/#" -v
+mosquitto_pub -h localhost -V mqttv5 -t "sensors/temp" -m "21.5" -q 1
+```
 
-### Clean Session False
+```rust
+// rumqttc v5 (Rust)
+use rumqttc::v5::mqttbytes::v5::PublishProperties;
+use rumqttc::v5::{Client, MqttOptions, QoS};
 
-Session state including in-flight messages and subscriptions persists between connections.
+let mut options = MqttOptions::new("my-client", "localhost", 1883);
+options.set_clean_start(true);
+let (client, mut connection) = Client::new(options, 10);
+client.subscribe("sensors/#", QoS::AtLeastOnce).unwrap();
+client
+    .publish_with_properties(
+        "sensors/temp",
+        QoS::AtLeastOnce,
+        false,
+        "21.5",
+        PublishProperties {
+            content_type: Some("text/plain".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+```
 
-Broker stores pending QoS 1 and QoS 2 messages for redelivery when client reconnects.
-
-Client ID must be valid (1-23 characters) for persistent sessions.
-
-### Clean Session True
-
-Session state is discarded when client disconnects.
-
-All subscriptions and in-flight messages are cleared. Fresh start on each connection.
-
-### Client Takeover
-
-New connection with same client ID disconnects previous session.
-
-Prevents duplicate connections but allows clients to reconnect after network issues.
-
----
-
-<Callout>
-  MQTT 5.0 support is planned for future releases. Currently only MQTT 3.1.1 is
-  supported.
-</Callout>
+`tests/mqtt5.rs` exercises the full 5.0 surface over raw sockets
+(negotiation, properties, aliases, session expiry, will delay,
+flow control, packet-size limits, shared subscriptions) plus a
+rumqttc v5 interop test.

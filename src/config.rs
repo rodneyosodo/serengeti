@@ -4,7 +4,7 @@ use tracing::Level;
 #[derive(Conf, Debug)]
 #[conf(
     env_prefix = "SERENGETI_",
-    about = "High-performance MQTT 3.1.1 broker",
+    about = "High-performance MQTT 3.1.1 and 5.0 broker",
     version
 )]
 pub struct Config {
