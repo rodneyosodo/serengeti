@@ -1,10 +1,11 @@
 # Serengeti
 
-High-performance MQTT 3.1.1 broker built in Rust.
+High-performance MQTT 3.1.1 and 5.0 broker built in Rust.
 
 ## Features
 
-- Full MQTT 3.1.1 support (QoS 0/1/2, wildcards, retained messages)
+- Full MQTT 3.1.1 and MQTT 5.0 support on one listener (QoS 0/1/2, wildcards, retained messages)
+- MQTT 5.0 properties and reason codes, topic aliases, session expiry with offline queueing, shared subscriptions, subscription options, message expiry, and Will Delay
 - Username/password authentication with PBKDF2 hashing
 - ACL-based topic authorization
 - In-memory and Redb persistent storage backends
@@ -19,6 +20,10 @@ cargo run --release
 ```bash
 mosquitto_sub -h localhost -t "test/topic" -v
 mosquitto_pub -h localhost -t "test/topic" -m "Hello"
+
+# MQTT 5.0 clients are negotiated per connection
+mosquitto_sub -h localhost -V mqttv5 -t "test/topic" -v
+mosquitto_pub -h localhost -V mqttv5 -t "test/topic" -m "Hello" -q 1
 ```
 
 ## Configuration

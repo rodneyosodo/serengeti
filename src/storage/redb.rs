@@ -13,7 +13,30 @@ use tracing::{debug, info};
 const RETAINED_TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("retained_messages");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredPublishProperties {
+    payload_format_indicator: Option<u8>,
+    message_expiry_interval: Option<u32>,
+    content_type: Option<String>,
+    response_topic: Option<String>,
+    correlation_data: Option<Vec<u8>>,
+    user_properties: Vec<(String, String)>,
+}
+
+/// Current on-disk retained format. New fields are appended after the
+/// legacy fields so pre-5.0 databases still decode via the fallback.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredMessage {
+    topic: String,
+    payload: Vec<u8>,
+    qos: u8,
+    retain: bool,
+    properties: Option<StoredPublishProperties>,
+    published_at_ms: u64,
+}
+
+/// Pre-MQTT-5.0 retained format (first four fields only).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LegacyStoredMessage {
     topic: String,
     payload: Vec<u8>,
     qos: u8,
@@ -27,24 +50,88 @@ impl From<&Message> for StoredMessage {
             payload: msg.payload.to_vec(),
             qos: msg.qos as u8,
             retain: msg.retain,
+            properties: Some(StoredPublishProperties {
+                payload_format_indicator: msg.properties.payload_format_indicator,
+                message_expiry_interval: msg.properties.message_expiry_interval,
+                content_type: msg.properties.content_type.clone(),
+                response_topic: msg.properties.response_topic.clone(),
+                correlation_data: msg.properties.correlation_data.as_ref().map(|b| b.to_vec()),
+                user_properties: msg
+                    .properties
+                    .user_properties
+                    .iter()
+                    .map(|up| (up.key.clone(), up.value.clone()))
+                    .collect(),
+            }),
+            published_at_ms: msg.published_at_ms,
         }
+    }
+}
+
+fn qos_from_u8(v: u8) -> QoS {
+    match v {
+        0 => QoS::AtMostOnce,
+        1 => QoS::AtLeastOnce,
+        _ => QoS::ExactlyOnce,
     }
 }
 
 impl From<StoredMessage> for Arc<Message> {
     fn from(stored: StoredMessage) -> Self {
+        use crate::protocol::properties::{PublishProperties, UserProperty};
+        use bytes::Bytes;
+        let properties = match stored.properties {
+            Some(p) => PublishProperties {
+                payload_format_indicator: p.payload_format_indicator,
+                message_expiry_interval: p.message_expiry_interval,
+                content_type: p.content_type,
+                response_topic: p.response_topic,
+                correlation_data: p.correlation_data.map(Bytes::from),
+                user_properties: p
+                    .user_properties
+                    .into_iter()
+                    .map(|(k, v)| UserProperty::new(k, v))
+                    .collect(),
+                ..Default::default()
+            },
+            None => PublishProperties::default(),
+        };
+        Arc::new(Message {
+            topic: stored.topic.into(),
+            payload: Bytes::from(stored.payload),
+            qos: qos_from_u8(stored.qos),
+            retain: stored.retain,
+            properties,
+            published_at_ms: stored.published_at_ms,
+        })
+    }
+}
+
+impl From<LegacyStoredMessage> for Arc<Message> {
+    fn from(stored: LegacyStoredMessage) -> Self {
         use bytes::Bytes;
         Arc::new(Message {
             topic: stored.topic.into(),
             payload: Bytes::from(stored.payload),
-            qos: match stored.qos {
-                0 => QoS::AtMostOnce,
-                1 => QoS::AtLeastOnce,
-                _ => QoS::ExactlyOnce,
-            },
+            qos: qos_from_u8(stored.qos),
             retain: stored.retain,
+            properties: Default::default(),
+            published_at_ms: 0,
         })
     }
+}
+
+/// Decode a stored retained value, falling back to the legacy format
+/// for databases written before MQTT 5.0 properties were persisted.
+fn decode_stored(bytes: &[u8]) -> Result<Arc<Message>, MqttError> {
+    let config = bincode::config::standard();
+    if let Ok((stored, _)) = bincode::serde::decode_from_slice::<StoredMessage, _>(bytes, config) {
+        return Ok(stored.into());
+    }
+    let (legacy, _): (LegacyStoredMessage, usize) =
+        bincode::serde::decode_from_slice(bytes, config)
+            .map_err(|e| MqttError::ConfigError(format!("Failed to deserialize message: {}", e)))?;
+    Ok(legacy.into())
 }
 
 pub struct RedbStorage {
@@ -120,15 +207,7 @@ impl RetainedStorage for RedbStorage {
                 .map_err(|e| MqttError::ConfigError(format!("Failed to get: {}", e)))?
             {
                 Some(value) => {
-                    let (stored, _): (StoredMessage, usize) =
-                        bincode::serde::decode_from_slice::<StoredMessage, _>(
-                            &value.value(),
-                            bincode::config::standard(),
-                        )
-                        .map_err(|e| {
-                            MqttError::ConfigError(format!("Failed to deserialize message: {}", e))
-                        })?;
-                    let message: Arc<Message> = stored.into();
+                    let message = decode_stored(&value.value())?;
                     debug!("Retrieved retained message for topic: {}", topic);
                     Ok(Some(message))
                 }
@@ -193,18 +272,7 @@ impl RetainedStorage for RedbStorage {
                     .map_err(|e| MqttError::ConfigError(format!("Failed to get: {}", e)))?
                 {
                     Some(value) => {
-                        let (stored, _): (StoredMessage, usize) =
-                            bincode::serde::decode_from_slice::<StoredMessage, _>(
-                                &value.value(),
-                                bincode::config::standard(),
-                            )
-                            .map_err(|e| {
-                                MqttError::ConfigError(format!(
-                                    "Failed to deserialize message: {}",
-                                    e
-                                ))
-                            })?;
-                        let message: Arc<Message> = stored.into();
+                        let message = decode_stored(&value.value())?;
                         Ok(vec![(Arc::from(pattern.as_str()), message)])
                     }
                     None => Ok(Vec::new()),
@@ -224,15 +292,7 @@ impl RetainedStorage for RedbStorage {
                 let value_bytes = value_accessor.value();
 
                 if topic_matches(&topic, &pattern) {
-                    let (stored, _): (StoredMessage, usize) =
-                        bincode::serde::decode_from_slice::<StoredMessage, _>(
-                            &value_bytes,
-                            bincode::config::standard(),
-                        )
-                        .map_err(|e| {
-                            MqttError::ConfigError(format!("Failed to deserialize message: {}", e))
-                        })?;
-                    let message: Arc<Message> = stored.into();
+                    let message = decode_stored(&value_bytes)?;
                     messages.push((Arc::from(topic), message));
                 }
             }
@@ -314,6 +374,8 @@ mod tests {
             payload: Bytes::from_static(b"test data"),
             qos: crate::protocol::types::QoS::AtLeastOnce,
             retain: true,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage
@@ -344,6 +406,8 @@ mod tests {
                     payload: Bytes::from_static(b"25"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
+                    properties: Default::default(),
+                    published_at_ms: 0,
                 }),
             )
             .await
@@ -357,6 +421,8 @@ mod tests {
                     payload: Bytes::from_static(b"60"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
+                    properties: Default::default(),
+                    published_at_ms: 0,
                 }),
             )
             .await
@@ -383,6 +449,8 @@ mod tests {
                         payload: Bytes::from_static(b"persistent data"),
                         qos: crate::protocol::types::QoS::AtLeastOnce,
                         retain: true,
+                        properties: Default::default(),
+                        published_at_ms: 0,
                     }),
                 )
                 .await
@@ -415,6 +483,8 @@ mod tests {
                     payload: Bytes::from_static(b"test"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
+                    properties: Default::default(),
+                    published_at_ms: 0,
                 }),
             )
             .await
@@ -445,6 +515,8 @@ mod tests {
                     payload: Bytes::from_static(b"test"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
+                    properties: Default::default(),
+                    published_at_ms: 0,
                 }),
             )
             .await
@@ -458,6 +530,8 @@ mod tests {
                     payload: Bytes::from_static(b"test2"),
                     qos: crate::protocol::types::QoS::AtLeastOnce,
                     retain: true,
+                    properties: Default::default(),
+                    published_at_ms: 0,
                 }),
             )
             .await

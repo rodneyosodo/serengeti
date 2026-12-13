@@ -23,6 +23,10 @@ impl RetainedMemoryStorage {
     /// Fast topic matching without allocations
     #[inline]
     fn topic_matches_fast(topic: &str, pattern: &str) -> bool {
+        // `$` topics are only matched by filters beginning with `$`.
+        if topic.starts_with('$') && pattern.starts_with(['+', '#']) {
+            return false;
+        }
         // Fast path: exact match
         if topic == pattern {
             return true;
@@ -124,6 +128,8 @@ mod tests {
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage
@@ -152,6 +158,8 @@ mod tests {
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage
@@ -173,6 +181,8 @@ mod tests {
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage
@@ -194,6 +204,8 @@ mod tests {
             payload: Bytes::from("25"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         let message2 = Arc::new(Message {
@@ -201,6 +213,8 @@ mod tests {
             payload: Bytes::from("22"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage
@@ -225,6 +239,8 @@ mod tests {
             payload: Bytes::from("25"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         let message2 = Arc::new(Message {
@@ -232,6 +248,8 @@ mod tests {
             payload: Bytes::from("60"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage
@@ -256,6 +274,8 @@ mod tests {
             payload: Bytes::from("test payload"),
             qos: crate::protocol::types::QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
 
         storage

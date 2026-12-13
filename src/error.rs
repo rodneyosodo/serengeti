@@ -18,4 +18,12 @@ pub enum MqttError {
     ConfigError(String),
     #[error("Not authorized: {0}")]
     NotAuthorized(String),
+    #[error("Unsupported protocol version: {0}")]
+    UnsupportedProtocolVersion(u8),
+    #[error("Protocol error")]
+    ProtocolError,
+    #[error("Malformed property: {0}")]
+    MalformedProperty(u8),
+    #[error("Packet too large")]
+    PacketTooLarge,
 }

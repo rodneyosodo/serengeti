@@ -1,6 +1,6 @@
-use crate::broker::state::BrokerState;
+use crate::broker::state::{BrokerState, DeliveryTarget};
 use crate::broker::trie::SubscriberId;
-use crate::protocol::types::Message;
+use crate::protocol::types::{Message, now_ms};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -17,6 +17,32 @@ enum SendOutcome {
     TimedOut,
 }
 
+/// Build the per-subscriber copy of `message`: delivery QoS is the
+/// lesser of published and granted QoS (3.8.3.1), the RETAIN flag
+/// follows Retain As Published for live forwarding (3.3.1), the
+/// matching Subscription Identifiers are attached, and the Message
+/// Expiry Interval is rewritten to the remaining validity. Returns
+/// `None` for an already-expired message.
+fn adjusted_for(message: &Message, target: &DeliveryTarget, now_ms: u64) -> Option<Arc<Message>> {
+    if message.is_expired_at(now_ms) {
+        return None;
+    }
+    let mut adjusted = (*message).clone();
+    adjusted.qos = message.qos.min(target.options.qos);
+    adjusted.retain = if target.options.retain_as_published {
+        message.retain
+    } else {
+        false
+    };
+    adjusted.properties.strip_delivery_fields();
+    adjusted
+        .properties
+        .subscription_identifiers
+        .clone_from(&target.subscription_identifiers);
+    adjusted.properties.message_expiry_interval = message.remaining_expiry_secs_at(now_ms);
+    Some(Arc::new(adjusted))
+}
+
 impl Router {
     pub fn new(message_send_timeout: u64) -> Self {
         Self {
@@ -24,34 +50,36 @@ impl Router {
         }
     }
 
-    /// Deliver `message` to every subscriber of `topic`.
+    /// Deliver `message` to every subscriber of `topic`, applying
+    /// each subscription's options (see `BrokerState::
+    /// matching_delivery_targets`). Disconnected persistent-session
+    /// subscribers instead get the message queued for redelivery
+    /// after reconnect (QoS 1/2 only), honouring Session Expiry.
     ///
-    /// Every queue is tried non-blockingly first. Queues that are full
-    /// are then waited on *concurrently* (one spawned task per full
-    /// queue, all awaited before returning so per-subscriber ordering
-    /// across publishes from this session is preserved): one publish
-    /// incurs at most one `message_send_timeout` period in total, not
-    /// one per slow subscriber, and a healthy subscriber later in the
-    /// fan-out is never delayed behind earlier full queues.
+    /// Every live queue is tried non-blockingly first. Queues that
+    /// are full are then waited on *concurrently* (one spawned task
+    /// per full queue, all awaited before returning so
+    /// per-subscriber ordering across publishes from this session
+    /// is preserved): one publish incurs at most one
+    /// `message_send_timeout` period in total, not one per slow
+    /// subscriber, and a healthy subscriber later in the fan-out is
+    /// never delayed behind earlier full queues.
     ///
     /// `own_sender` is the publishing session's own outbound sender,
     /// when known. A full own queue is never waited on: the session
-    /// task itself is the only consumer that can free space, so waiting
-    /// would stall until timeout. The session loop services its
-    /// outbound queue between buffered packets, which normally keeps
-    /// space available; a self-delivery to an already-full queue is
-    /// dropped (logged at trace level) rather than stalling the
-    /// publisher and every later subscriber.
+    /// task itself is the only consumer that can free space, so
+    /// waiting would stall until timeout. A self-delivery to an
+    /// already-full queue is dropped (logged at trace level) rather
+    /// than stalling the publisher and every later subscriber.
     pub async fn route_message(
         &self,
         state: &BrokerState,
         topic: &str,
         message: Arc<Message>,
         own_sender: Option<&mpsc::Sender<Arc<Message>>>,
+        publisher_id: Option<&str>,
     ) {
-        // One lock acquisition, one clients-map pin and one trie walk for
-        // the whole fan-out (see `BrokerState::matching_senders`).
-        let targets = state.matching_senders(topic);
+        let targets = state.matching_delivery_targets(topic, publisher_id);
 
         trace!(
             "Routing message to topic '{}' - {} subscribers",
@@ -63,34 +91,43 @@ impl Router {
             return;
         }
 
-        // Fast path for everyone: try_send first. On a full queue, wait
-        // (bounded) for space instead of dropping — for every QoS level.
-        // Dropping QoS 0 the instant a burst fills the queue makes loss
-        // depend on scheduler timing: a faster publisher path floods the
-        // queue before the subscriber's task drains it, even when the
-        // subscriber is keeping up over a slightly longer window.
-        // Backpressure bounds memory by the queue capacity (the
-        // publisher's session task waits, other clients are unaffected),
-        // and the timeout still drops to a truly stuck subscriber.
-        let mut full: Vec<(SubscriberId, mpsc::Sender<Arc<Message>>)> = Vec::new();
-        for (client_id, sender) in targets {
-            match sender.try_send(Arc::clone(&message)) {
+        let now = now_ms();
+        let mut full: Vec<(SubscriberId, mpsc::Sender<Arc<Message>>, Arc<Message>)> = Vec::new();
+        for target in targets {
+            let Some(adjusted) = adjusted_for(&message, &target, now) else {
+                trace!(
+                    "Message for topic '{}' expired before delivery to '{}'",
+                    topic, target.client_id
+                );
+                continue;
+            };
+            let Some(sender) = target.sender else {
+                // Offline persistent session: queue QoS 1/2 messages
+                // for delivery on reconnect (unless expired/full).
+                if adjusted.qos != crate::protocol::types::QoS::AtMostOnce
+                    && state.enqueue_offline_message(&target.client_id, Arc::clone(&adjusted))
+                {
+                    trace!("Queued message for offline client '{}'", target.client_id);
+                }
+                continue;
+            };
+            match sender.try_send(Arc::clone(&adjusted)) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     if own_sender.is_some_and(|own| own.same_channel(&sender)) {
                         trace!(
                             "Own subscriber queue full for client '{}'; \
                              dropping self-delivery instead of waiting on itself",
-                            client_id
+                            target.client_id
                         );
                     } else {
-                        full.push((client_id, sender));
+                        full.push((target.client_id, sender, adjusted));
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     warn!(
                         "Channel closed for client '{}', cannot send QoS {:?} message",
-                        client_id, message.qos
+                        target.client_id, adjusted.qos
                     );
                 }
             }
@@ -100,19 +137,19 @@ impl Router {
             return;
         }
 
-        // Overlap the bounded waits: spawn one task per full queue into
-        // a JoinSet and await them all, so total added latency is one
-        // timeout period (or the slowest drain), not one per slow
-        // subscriber. The JoinSet owns the sends: if this routing
-        // future is dropped (caller cancelled), dropping the set aborts
-        // the pending send tasks instead of detaching them to deliver
-        // later into queues the caller no longer watches.
+        // Overlap the bounded waits: spawn one task per full queue
+        // into a JoinSet and await them all, so total added latency
+        // is one timeout period (or the slowest drain), not one per
+        // slow subscriber. The JoinSet owns the sends: if this
+        // routing future is dropped (caller cancelled), dropping
+        // the set aborts the pending send tasks instead of
+        // detaching them to deliver later into queues the caller no
+        // longer watches.
         let timeout = Duration::from_secs(self.message_send_timeout);
         let mut pending = tokio::task::JoinSet::new();
-        for (client_id, sender) in full {
-            let message = Arc::clone(&message);
+        for (client_id, sender, adjusted) in full {
             pending.spawn(async move {
-                let outcome = match tokio::time::timeout(timeout, sender.send(message)).await {
+                let outcome = match tokio::time::timeout(timeout, sender.send(adjusted)).await {
                     Ok(Ok(())) => SendOutcome::Sent,
                     Ok(Err(_)) => SendOutcome::Closed,
                     Err(_) => SendOutcome::TimedOut,
@@ -171,6 +208,8 @@ mod tests {
                 payload: bytes::Bytes::from("filler"),
                 qos: QoS::AtMostOnce,
                 retain: false,
+                properties: Default::default(),
+                published_at_ms: 0,
             })
         };
         let (slow1_tx, _slow1_rx) = mpsc::channel(1);
@@ -190,6 +229,8 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         let began = std::time::Instant::now();
         let route = {
@@ -197,7 +238,7 @@ mod tests {
             let message = Arc::clone(&message);
             tokio::spawn(async move {
                 router
-                    .route_message(&state, "test/topic", message, None)
+                    .route_message(&state, "test/topic", message, None, None)
                     .await
             })
         };
@@ -233,6 +274,8 @@ mod tests {
             payload: bytes::Bytes::from("filler"),
             qos: QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         }))
         .unwrap();
         state.register_client("slow".to_string(), tx);
@@ -243,13 +286,15 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         let route = {
             let state = state.clone();
             let message = Arc::clone(&message);
             tokio::spawn(async move {
                 router
-                    .route_message(&state, "test/topic", message, None)
+                    .route_message(&state, "test/topic", message, None, None)
                     .await
             })
         };
@@ -280,6 +325,8 @@ mod tests {
             payload: bytes::Bytes::from("filler"),
             qos: QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         }))
         .unwrap();
         state.register_client("self".to_string(), tx.clone());
@@ -290,10 +337,12 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         let began = std::time::Instant::now();
         router
-            .route_message(&state, "test/topic", message, Some(&tx))
+            .route_message(&state, "test/topic", message, Some(&tx), None)
             .await;
         assert!(
             began.elapsed() < std::time::Duration::from_millis(500),
@@ -311,9 +360,13 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtMostOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         let topic = message.topic.clone();
-        router.route_message(&state, &topic, message, None).await;
+        router
+            .route_message(&state, &topic, message, None, None)
+            .await;
     }
 
     #[tokio::test]
@@ -325,9 +378,13 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::AtLeastOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         let topic = message.topic.clone();
-        router.route_message(&state, &topic, message, None).await;
+        router
+            .route_message(&state, &topic, message, None, None)
+            .await;
     }
 
     #[tokio::test]
@@ -339,8 +396,12 @@ mod tests {
             payload: bytes::Bytes::from("test"),
             qos: QoS::ExactlyOnce,
             retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
         });
         let topic = message.topic.clone();
-        router.route_message(&state, &topic, message, None).await;
+        router
+            .route_message(&state, &topic, message, None, None)
+            .await;
     }
 }
