@@ -1500,6 +1500,15 @@ impl Session {
             payload.len()
         );
 
+        // A PUBLISH sent from a Client to a Server MUST NOT contain
+        // a Subscription Identifier [MQTT-3.3.4-6]: protocol error
+        // (identifiers are only ever added by the server outbound).
+        if is_v5 && !properties.subscription_identifiers.is_empty() {
+            return self
+                .protocol_error_disconnect(reason_code::PROTOCOL_ERROR)
+                .await;
+        }
+
         // Resolve a Topic Alias (3.3.2.3.4): an empty Topic Name with
         // an alias refers to the topic previously bound to it.
         let topic: Arc<str> = if is_v5 {
@@ -1820,7 +1829,10 @@ impl Session {
                 continue;
             }
             if retained.is_expired_at(now_ms()) {
-                self.state.delete_retained(&retained.topic).await;
+                // Skip without deleting: this snapshot may be stale —
+                // a publisher may already have stored a newer retained
+                // message for the same topic after our read, and an
+                // unconditional delete would remove that newer message.
                 continue;
             }
             let effective_qos = retained.qos.min(granted.qos);

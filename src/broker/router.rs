@@ -101,16 +101,31 @@ impl Router {
                 );
                 continue;
             };
-            let Some(sender) = target.sender else {
-                // Offline persistent session: queue QoS 1/2 messages
-                // for delivery on reconnect (unless expired/full).
-                if adjusted.qos != crate::protocol::types::QoS::AtMostOnce
-                    && state.enqueue_offline_message(&target.client_id, Arc::clone(&adjusted))
-                {
+            // Resolve the live sender, handling the reconnect race:
+            // the target snapshot may show no sender while the client
+            // reconnects (registering a live sender and draining the
+            // offline queue) before we enqueue. A QoS 1/2 message for a
+            // persistent session must reach either the offline queue
+            // or the live sender — never silently dropped between them.
+            let mut sender = target.sender;
+            if sender.is_none() {
+                let queued = adjusted.qos != crate::protocol::types::QoS::AtMostOnce
+                    && state.enqueue_offline_message(&target.client_id, Arc::clone(&adjusted));
+                if queued {
                     trace!("Queued message for offline client '{}'", target.client_id);
+                    continue;
                 }
-                continue;
-            };
+                // Enqueue failed (session drained by a reconnect,
+                // expired, or queue full): re-resolve the live sender
+                // and fall through to live delivery when one exists.
+                sender = state.get_client_sender(&target.client_id);
+                if sender.is_none() {
+                    // No live sender and nowhere to queue (expired
+                    // session or full offline queue): drop.
+                    continue;
+                }
+            }
+            let sender = sender.expect("resolved above");
             match sender.try_send(Arc::clone(&adjusted)) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -125,10 +140,39 @@ impl Router {
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    warn!(
-                        "Channel closed for client '{}', cannot send QoS {:?} message",
-                        target.client_id, adjusted.qos
-                    );
+                    // The captured sender may pre-date a takeover:
+                    // retry once with the current live sender.
+                    let retried = state
+                        .get_client_sender(&target.client_id)
+                        .filter(|retry| !retry.same_channel(&sender));
+                    match retried {
+                        Some(retry) => match retry.try_send(Arc::clone(&adjusted)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                if own_sender.is_some_and(|own| own.same_channel(&retry)) {
+                                    trace!(
+                                        "Own subscriber queue full for client '{}'; \
+                                         dropping self-delivery instead of waiting on itself",
+                                        target.client_id
+                                    );
+                                } else {
+                                    full.push((target.client_id, retry, adjusted));
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                warn!(
+                                    "Channel closed for client '{}', cannot send QoS {:?} message",
+                                    target.client_id, adjusted.qos
+                                );
+                            }
+                        },
+                        None => {
+                            warn!(
+                                "Channel closed for client '{}', cannot send QoS {:?} message",
+                                target.client_id, adjusted.qos
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -348,6 +392,41 @@ mod tests {
             began.elapsed() < std::time::Duration::from_millis(500),
             "routing to own full queue stalled for {:?}",
             began.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_offline_persistent_subscriber_queues_instead_of_dropping() {
+        use crate::broker::state::SessionState;
+
+        let state = BrokerState::new();
+        let router = Router::new(5);
+        state.add_subscription("test/topic".to_string(), "offline1".to_string());
+        state.store_session_state(
+            "offline1".to_string(),
+            SessionState {
+                clean_session: false,
+                ..Default::default()
+            },
+        );
+        let message = Arc::new(Message {
+            topic: Arc::from("test/topic"),
+            payload: bytes::Bytes::from("while-away"),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            properties: Default::default(),
+            published_at_ms: 0,
+        });
+        router
+            .route_message(&state, "test/topic", message, None, Some("publisher"))
+            .await;
+        let stored = state
+            .take_session_state(&"offline1".to_string())
+            .expect("persistent session state present");
+        assert_eq!(stored.queued_messages.len(), 1);
+        assert_eq!(
+            stored.queued_messages.front().unwrap().payload,
+            bytes::Bytes::from("while-away")
         );
     }
 

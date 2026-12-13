@@ -259,6 +259,40 @@ impl RawClient {
     }
 }
 
+#[tokio::test]
+async fn v5_publish_with_subscription_identifier_is_protocol_error() {
+    let (port, token) = start_broker(10 * 1024 * 1024).await;
+    let mut pubc = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "subid-pub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    pubc.expect_connack().await;
+    // [MQTT-3.3.4-6]: a client-to-server PUBLISH MUST NOT contain a
+    // Subscription Identifier.
+    pubc.publish(
+        "some/topic",
+        b"x",
+        QoS::AtMostOnce,
+        false,
+        None,
+        PublishProperties {
+            subscription_identifiers: vec![9],
+            ..Default::default()
+        },
+    )
+    .await;
+    match pubc.recv().await {
+        Packet::Disconnect { reason_code, .. } => assert_eq!(reason_code, 0x82),
+        other => panic!("expected DISCONNECT 0x82, got {other:?}"),
+    }
+    token.cancel();
+}
+
 fn opts(qos: QoS) -> SubscriptionOptions {
     SubscriptionOptions {
         qos,

@@ -206,12 +206,15 @@ Indicator, Message Expiry Interval, Content Type, Response Topic,
 Correlation Data and User Property (all carried onto the published
 will message).
 
-With a positive Will Delay Interval the will is published that many
-seconds after an ungraceful disconnect, unless the client reconnects
-with Clean Start = 0 inside the window (which cancels the will). A
-will whose Message Expiry Interval is shorter than the delay expires
-unpublished. Wills are never published after a graceful DISCONNECT
-or during broker shutdown.
+With a positive Will Delay Interval the will is published when the
+delay passes or the session ends (Session Expiry), whichever comes
+first (spec 3.1.3.2.2) — so with Session Expiry 0 the will is
+published immediately on ungraceful disconnect, and within a
+persistent session it waits at most the remaining session lifetime.
+Reconnecting with Clean Start = 0 inside the delay window cancels
+the will. A will whose Message Expiry Interval is shorter than the
+effective delay expires unpublished. Wills are never published after
+a graceful DISCONNECT or during broker shutdown.
 
 ---
 
