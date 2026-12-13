@@ -15,22 +15,22 @@ Supports all three QoS levels, retained messages, and topic wildcards.
 
 Full implementation of all MQTT 3.1.1 packet types.
 
-| Packet Type | Description |
-| --- | --- |
-| CONNECT | Client connection initiation |
-| CONNACK | Connection acknowledgment |
-| PUBLISH | Message publication |
-| PUBACK | QoS 1 acknowledgment |
-| PUBREC | QoS 2 acknowledgment |
-| PUBREL | QoS 2 release |
-| PUBCOMP | QoS 2 completion |
-| SUBSCRIBE | Topic subscription |
-| SUBACK | Subscription acknowledgment |
-| UNSUBSCRIBE | Topic unsubscription |
-| UNSUBACK | Unsubscription acknowledgment |
-| PINGREQ | Keep-alive request |
-| PINGRESP | Keep-alive response |
-| DISCONNECT | Client disconnection |
+| Packet Type | Description                   |
+| ----------- | ----------------------------- |
+| CONNECT     | Client connection initiation  |
+| CONNACK     | Connection acknowledgment     |
+| PUBLISH     | Message publication           |
+| PUBACK      | QoS 1 acknowledgment          |
+| PUBREC      | QoS 2 acknowledgment          |
+| PUBREL      | QoS 2 release                 |
+| PUBCOMP     | QoS 2 completion              |
+| SUBSCRIBE   | Topic subscription            |
+| SUBACK      | Subscription acknowledgment   |
+| UNSUBSCRIBE | Topic unsubscription          |
+| UNSUBACK    | Unsubscription acknowledgment |
+| PINGREQ     | Keep-alive request            |
+| PINGRESP    | Keep-alive response           |
+| DISCONNECT  | Client disconnection          |
 
 ---
 
@@ -178,14 +178,14 @@ Four bytes with continuation bits (maximum)
 
 CONNECT packet flags control connection behavior.
 
-| Flag | Description |
-| --- | --- |
-| Clean session | Start with clean session state |
-| Will flag | Last will testament message present |
-| Will QoS | QoS level for will message |
-| Will retain | Retain flag for will message |
-| Username | Username present in payload |
-| Password | Password present in payload |
+| Flag          | Description                         |
+| ------------- | ----------------------------------- |
+| Clean session | Start with clean session state      |
+| Will flag     | Last will testament message present |
+| Will QoS      | QoS level for will message          |
+| Will retain   | Retain flag for will message        |
+| Username      | Username present in payload         |
+| Password      | Password present in payload         |
 
 ---
 
@@ -193,14 +193,14 @@ CONNECT packet flags control connection behavior.
 
 CONNACK return codes indicate connection status.
 
-| Code | Description |
-| --- | --- |
-| 0 | Connection accepted |
-| 1 | Connection refused, unacceptable protocol version |
-| 2 | Connection refused, identifier rejected |
-| 3 | Connection refused, server unavailable |
-| 4 | Connection refused, bad username or password |
-| 5 | Connection refused, not authorized |
+| Code | Description                                       |
+| ---- | ------------------------------------------------- |
+| 0    | Connection accepted                               |
+| 1    | Connection refused, unacceptable protocol version |
+| 2    | Connection refused, identifier rejected           |
+| 3    | Connection refused, server unavailable            |
+| 4    | Connection refused, bad username or password      |
+| 5    | Connection refused, not authorized                |
 
 ---
 
@@ -245,5 +245,6 @@ Prevents duplicate connections but allows clients to reconnect after network iss
 ---
 
 <Callout>
-  MQTT 5.0 support is planned for future releases. Currently only MQTT 3.1.1 is supported.
+  MQTT 5.0 support is planned for future releases. Currently only MQTT 3.1.1 is
+  supported.
 </Callout>

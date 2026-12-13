@@ -7,22 +7,22 @@ description: Configure Serengeti broker settings
 
 Configure Serengeti using command-line arguments or environment variables prefixed with `SERENGETI_`.
 
-| Option | Short | Env Variable | Default | Description |
-| --- | --- | --- | --- | --- |
-| `--host` | `-H` | `SERENGETI_HOST` | `0.0.0.0` | Bind address |
-| `--port` | `-p` | `SERENGETI_PORT` | `1883` | Port to listen on |
-| `--log-level` | `-l` | `SERENGETI_LOG_LEVEL` | `info` | Log level (trace, debug, info, warn, error) |
-| `--log-format` |  | `SERENGETI_LOG_FORMAT` | `json` | Log format (json or text) |
-| `--buffer-size` | `-b` | `SERENGETI_BUFFER_SIZE` | `524288` | Socket buffer size in bytes |
-| `--socket-backlog` | `-B` | `SERENGETI_SOCKET_BACKLOG` | `1024` | TCP socket backlog |
-| `--max-read-buffer-size` | `-M` | `SERENGETI_MAX_READ_BUFFER_SIZE` | `10485760` | Maximum read buffer size (10 MB) |
-| `--max-retained-buffer-size` | `-R` | `SERENGETI_MAX_RETAINED_BUFFER_SIZE` | `1048576` | Maximum retained buffer size (1 MB) |
-| `--message-send-timeout` | `-T` | `SERENGETI_MESSAGE_SEND_TIMEOUT` | `5` | Message send timeout in seconds |
-| `--max-packet-errors` | `-E` | `SERENGETI_MAX_PACKET_ERRORS` | `100` | Maximum packet errors before disconnect |
-| `--enable-auth` | `-a` | `SERENGETI_ENABLE_AUTH` | `false` | Enable authentication |
-| `--auth-file` | `-A` | `SERENGETI_AUTH_FILE` | `auth.json` | Auth configuration file |
-| `--storage` | `-s` | `SERENGETI_STORAGE` | `memory` | Storage backend (memory or redb) |
-| `--storage-path` | `-S` | `SERENGETI_STORAGE_PATH` | `./broker.redb` | Storage file path |
+| Option                       | Short | Env Variable                         | Default         | Description                                 |
+| ---------------------------- | ----- | ------------------------------------ | --------------- | ------------------------------------------- |
+| `--host`                     | `-H`  | `SERENGETI_HOST`                     | `0.0.0.0`       | Bind address                                |
+| `--port`                     | `-p`  | `SERENGETI_PORT`                     | `1883`          | Port to listen on                           |
+| `--log-level`                | `-l`  | `SERENGETI_LOG_LEVEL`                | `info`          | Log level (trace, debug, info, warn, error) |
+| `--log-format`               |       | `SERENGETI_LOG_FORMAT`               | `json`          | Log format (json or text)                   |
+| `--buffer-size`              | `-b`  | `SERENGETI_BUFFER_SIZE`              | `524288`        | Socket buffer size in bytes                 |
+| `--socket-backlog`           | `-B`  | `SERENGETI_SOCKET_BACKLOG`           | `1024`          | TCP socket backlog                          |
+| `--max-read-buffer-size`     | `-M`  | `SERENGETI_MAX_READ_BUFFER_SIZE`     | `10485760`      | Maximum read buffer size (10 MB)            |
+| `--max-retained-buffer-size` | `-R`  | `SERENGETI_MAX_RETAINED_BUFFER_SIZE` | `1048576`       | Maximum retained buffer size (1 MB)         |
+| `--message-send-timeout`     | `-T`  | `SERENGETI_MESSAGE_SEND_TIMEOUT`     | `5`             | Message send timeout in seconds             |
+| `--max-packet-errors`        | `-E`  | `SERENGETI_MAX_PACKET_ERRORS`        | `100`           | Maximum packet errors before disconnect     |
+| `--enable-auth`              | `-a`  | `SERENGETI_ENABLE_AUTH`              | `false`         | Enable authentication                       |
+| `--auth-file`                | `-A`  | `SERENGETI_AUTH_FILE`                | `auth.json`     | Auth configuration file                     |
+| `--storage`                  | `-s`  | `SERENGETI_STORAGE`                  | `memory`        | Storage backend (memory or redb)            |
+| `--storage-path`             | `-S`  | `SERENGETI_STORAGE_PATH`             | `./broker.redb` | Storage file path                           |
 
 ---
 
@@ -165,5 +165,6 @@ CMD ["serengeti", "--host", "0.0.0.0", "--port", "1883"]
 ```
 
 <Callout>
-  For persistent configuration, use environment variables or orchestration tools like Kubernetes ConfigMaps.
+  For persistent configuration, use environment variables or orchestration tools
+  like Kubernetes ConfigMaps.
 </Callout>
