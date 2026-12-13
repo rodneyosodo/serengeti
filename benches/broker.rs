@@ -344,6 +344,37 @@ fn bench_retained_storage(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_matching_delivery_targets(c: &mut Criterion) {
+    let mut group = c.benchmark_group("matching_delivery_targets");
+
+    for num_clients in [100, 1000, 10000] {
+        group.bench_with_input(
+            BenchmarkId::new("many_clients", num_clients),
+            &num_clients,
+            |b, n| {
+                b.iter_batched(
+                    || {
+                        let state = BrokerState::new();
+                        let mut receivers = Vec::with_capacity(*n);
+                        for i in 0..*n {
+                            let (tx, rx) = mpsc::channel(64);
+                            receivers.push(rx);
+                            state.register_client(format!("client{i}"), tx);
+                            state.add_subscription("bench/topic".to_string(), format!("client{i}"));
+                        }
+                        (state, receivers)
+                    },
+                    |(state, _receivers)| {
+                        black_box(state.matching_delivery_targets("bench/topic", None));
+                    },
+                    criterion::BatchSize::SmallInput,
+                )
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_trie_find_matching,
@@ -352,5 +383,6 @@ criterion_group!(
     bench_packet_decode,
     bench_router_route,
     bench_retained_storage,
+    bench_matching_delivery_targets,
 );
 criterion_main!(benches);

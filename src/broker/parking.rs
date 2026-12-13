@@ -802,7 +802,9 @@ async fn handshake(
         config
             .state
             .remove_client_subscriptions_if_current(&client_id, generation);
-        config.state.remove_session_state(&client_id);
+        config
+            .state
+            .remove_session_state_if_current(&client_id, Some(generation));
         existing_subscriptions = 0;
     }
 
@@ -992,7 +994,10 @@ fn expire(mut parked: ParkedSession, config: ParkingConfig, suppress_will: bool)
     // socket is enough, and avoids allocating a Session for every short-lived
     // connection (important for connection-rate workloads).
     if parked.will_message.is_none() {
-        let persists = !parked.clean_session && parked.session_expiry_interval > 0;
+        // Persistence is keyed on the effective expiry alone (see
+        // Session::session_persists): a Clean Start=1 connection
+        // with a positive MQTT 5.0 expiry still persists.
+        let persists = parked.session_expiry_interval > 0;
         if persists {
             let state = config.state.clone();
             let client_id = parked.client_id;

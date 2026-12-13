@@ -127,7 +127,10 @@ pub struct BrokerState {
     // raw filters keep their `$share/<group>/` prefix so overlapping
     // shared and non-shared subscriptions stay distinct. The trie
     // holds the de-shared inner filter for matching.
-    subscription_options: Arc<RwLock<StdHashMap<(ClientId, String), SubscriptionOptions>>>,
+    // Indexed by client so publish routing only touches the
+    // candidate client's own filters, never the whole map.
+    subscription_options:
+        Arc<RwLock<StdHashMap<ClientId, StdHashMap<String, SubscriptionOptions>>>>,
 
     // Round-robin counters per shared-subscription group name.
     shared_group_counters: Arc<Mutex<StdHashMap<String, u64>>>,
@@ -284,8 +287,9 @@ impl BrokerState {
             .unwrap_or_else(|| raw_filter.to_string());
         subscriptions.insert(&inner, client_id);
         let mut stored = rw_write(&self.subscription_options);
-        let is_new = !stored.contains_key(&(client_id.clone(), raw_filter.to_string()));
-        stored.insert((client_id.clone(), raw_filter.to_string()), options);
+        let per_client = stored.entry(client_id.clone()).or_default();
+        let is_new = !per_client.contains_key(raw_filter);
+        per_client.insert(raw_filter.to_string(), options);
         drop(stored);
         if is_new {
             let counts = self.subscription_counts.pin();
@@ -309,9 +313,17 @@ impl BrokerState {
             .unwrap_or_else(|| raw_filter.to_string());
         let removed_opt = {
             let mut stored = rw_write(&self.subscription_options);
-            stored
-                .remove(&(client_id.clone(), raw_filter.to_string()))
-                .is_some()
+            let removed = stored
+                .get_mut(client_id)
+                .is_some_and(|per_client| per_client.remove(raw_filter).is_some());
+            if removed
+                && stored
+                    .get(client_id)
+                    .is_some_and(|per_client| per_client.is_empty())
+            {
+                stored.remove(client_id);
+            }
+            removed
         };
         let removed_trie = subscriptions.remove(&inner, client_id);
         if !removed_opt && !removed_trie {
@@ -323,12 +335,13 @@ impl BrokerState {
         if removed_trie {
             let still_covered = {
                 let stored = rw_read(&self.subscription_options);
-                stored.keys().any(|(c, f)| {
-                    c == client_id
-                        && split_shared_filter(f)
+                stored.get(client_id).is_some_and(|per_client| {
+                    per_client.keys().any(|f| {
+                        split_shared_filter(f)
                             .map(|(_, i)| i)
                             .unwrap_or_else(|| f.clone())
                             == inner
+                    })
                 })
             };
             if still_covered {
@@ -349,7 +362,7 @@ impl BrokerState {
 
     fn clear_subscription_options_for(&self, client_id: &ClientId) {
         let mut stored = rw_write(&self.subscription_options);
-        stored.retain(|(c, _), _| c != client_id);
+        stored.remove(client_id);
     }
 
     pub fn add_subscription(&self, topic: Topic, client_id: ClientId) -> bool {
@@ -395,10 +408,14 @@ impl BrokerState {
     pub fn client_subscriptions(&self, client_id: &str) -> Vec<(String, SubscriptionOptions)> {
         let stored = rw_read(&self.subscription_options);
         stored
-            .iter()
-            .filter(|((c, _), _)| c == client_id)
-            .map(|((_, f), o)| (f.clone(), *o))
-            .collect()
+            .get(client_id)
+            .map(|per_client| {
+                per_client
+                    .iter()
+                    .map(|(f, o)| (f.clone(), *o))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
     }
 
     pub fn subscription_count(&self, client_id: &str) -> usize {
@@ -574,12 +591,16 @@ impl BrokerState {
     /// overlapping non-shared subscriptions collapse to one copy at
     /// the highest granted QoS among eligible filters (No Local
     /// filters of the publisher itself are ineligible), carrying all
-    /// matching Subscription Identifiers; shared subscriptions in a
-    /// group deliver to exactly one member (round-robin). The `$`
+    /// matching Subscription Identifiers. Shared subscriptions are
+    /// selected independently per distinct (ShareName, filter) pair
+    /// — each delivers to exactly one member (round-robin) — and a
+    /// client's ordinary subscription never suppresses its shared
+    /// memberships. The `$`
     /// wildcard rule (4.7.2) is applied on the stored filters, so a
     /// trie hit from a wildcard-first filter never delivers `$...`
     /// topics. Clients with no live sender are returned with
     /// `sender: None` for offline queueing decisions by the caller.
+    #[allow(clippy::type_complexity)] // (group, inner) -> per-client match entries
     pub fn matching_delivery_targets(
         &self,
         topic: &str,
@@ -598,7 +619,11 @@ impl BrokerState {
         let clients = self.clients.pin();
 
         let mut targets: Vec<DeliveryTarget> = Vec::new();
-        let mut shared_groups: StdHashMap<String, Vec<DeliveryTarget>> = StdHashMap::new();
+        // Keyed by (ShareName, inner filter): distinct shared
+        // subscriptions that happen to share a group name still
+        // select (and deliver) independently (4.8.2).
+        let mut shared_groups: StdHashMap<(String, String), Vec<DeliveryTarget>> =
+            StdHashMap::new();
 
         let mut sorted_candidates = candidate_ids;
         sorted_candidates.sort_unstable();
@@ -606,10 +631,14 @@ impl BrokerState {
 
         for client_id in sorted_candidates {
             let mut own_filters: Vec<(String, SubscriptionOptions)> = stored
-                .iter()
-                .filter(|((c, _), _)| c.as_str() == client_id.as_ref())
-                .map(|((_, f), o)| (f.clone(), *o))
-                .collect();
+                .get(client_id.as_ref())
+                .map(|per_client| {
+                    per_client
+                        .iter()
+                        .map(|(f, o)| (f.clone(), *o))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             own_filters.sort_by(|a, b| a.0.cmp(&b.0));
 
             let all_entries_exist = !own_filters.is_empty();
@@ -666,35 +695,30 @@ impl BrokerState {
             if !eligible.is_empty() {
                 targets.push(DeliveryTarget {
                     client_id: Arc::clone(&client_id),
-                    sender,
+                    sender: sender.clone(),
                     options: best_of(&eligible),
                     subscription_identifiers: ids_of(&eligible),
                     shared_group: None,
                 });
-                continue;
-            }
-            // A non-shared match that exists but is entirely
-            // No-Local-ineligible suppresses shared delivery too
-            // (the ineligible filters are the publisher's own; a
-            // shared copy back to itself would violate No Local
-            // for the overlapping intent). Only when there were no
-            // non-shared matches do shared groups contribute.
-            if !non_shared.is_empty() {
-                continue;
             }
 
-            let mut by_group: StdHashMap<
-                String,
+            // Shared memberships are independent of the ordinary
+            // subscription above: group by (ShareName, inner filter).
+            let mut by_shared: StdHashMap<
+                (String, String),
                 Vec<(Option<String>, String, SubscriptionOptions)>,
             > = StdHashMap::new();
             for entry in matches {
                 if let Some(group) = &entry.0 {
-                    by_group.entry(group.clone()).or_default().push(entry);
+                    by_shared
+                        .entry((group.clone(), entry.1.clone()))
+                        .or_default()
+                        .push(entry);
                 }
             }
-            for (group, subs) in by_group {
+            for ((group, inner), subs) in by_shared {
                 shared_groups
-                    .entry(group)
+                    .entry((group, inner))
                     .or_default()
                     .push(DeliveryTarget {
                         client_id: Arc::clone(&client_id),
@@ -708,11 +732,15 @@ impl BrokerState {
         drop(stored);
         drop(clients);
 
-        // One member per shared group, round-robin across publishes.
-        let mut group_names: Vec<String> = shared_groups.keys().cloned().collect();
-        group_names.sort_unstable();
-        for group in group_names {
-            let mut members = shared_groups.remove(&group).unwrap_or_default();
+        // One member per distinct shared subscription, round-robin
+        // across publishes.
+        let mut group_keys: Vec<(String, String)> = shared_groups.keys().cloned().collect();
+        group_keys.sort_unstable();
+        for (group, inner) in group_keys {
+            let counter_key = format!("{group}\u{0}{inner}");
+            let mut members = shared_groups
+                .remove(&(group.clone(), inner))
+                .unwrap_or_default();
             members.sort_by(|a, b| a.client_id.cmp(&b.client_id));
             if members.is_empty() {
                 continue;
@@ -722,7 +750,7 @@ impl BrokerState {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                let entry = counters.entry(group.clone()).or_insert(0);
+                let entry = counters.entry(counter_key).or_insert(0);
                 let value = *entry;
                 *entry = entry.wrapping_add(1);
                 value
@@ -815,6 +843,30 @@ impl BrokerState {
     pub fn remove_session_state(&self, client_id: &ClientId) {
         let mut sessions = rw_write(&self.sessions);
         sessions.remove(client_id);
+    }
+
+    /// Remove a stored session state only while `generation` still
+    /// owns `client_id` (atomically, under the subscriptions write
+    /// lock that generation claims exclude themselves from via the
+    /// read lock). A stale cleanup must not delete its successor's
+    /// in-flight state. `None` generation means unconditional
+    /// (legacy/manual sessions). Returns whether removal was allowed.
+    pub fn remove_session_state_if_current(
+        &self,
+        client_id: &ClientId,
+        generation: Option<u64>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            self.remove_session_state(client_id);
+            return true;
+        };
+        let _subscriptions = rw_write(&self.subscriptions);
+        if !self.client_generation_is_current(client_id, generation) {
+            return false;
+        }
+        let mut sessions = rw_write(&self.sessions);
+        sessions.remove(client_id);
+        true
     }
 
     pub fn get_session_state(&self, client_id: &ClientId) -> Option<SessionState> {

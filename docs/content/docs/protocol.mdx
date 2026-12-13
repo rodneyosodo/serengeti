@@ -186,7 +186,10 @@ Topic Aliases (3.3.2.3.4) shorten repeated PUBLISH topic names:
   rewrite the interval to the remaining validity.
 - **Receive Maximum**: the broker never sends more unacknowledged
   QoS 1/2 PUBLISH packets than the client advertised; excess
-  deliveries are held and flushed as acknowledgements arrive. The
+  deliveries are held (in a bounded queue of 8192; beyond that,
+  excess deliveries are dropped with a warning) and flushed as
+  acknowledgements arrive. Held messages that pass their Message
+  Expiry while waiting are dropped at flush time. The
   broker likewise disconnects (`0x93`) a client that exceeds the
   advertised inbound Receive Maximum on held QoS 2 messages.
 - **Maximum Packet Size**: packets larger than the advertised

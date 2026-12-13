@@ -49,6 +49,11 @@ const PARK_IDLE_DELAY: std::time::Duration = std::time::Duration::from_millis(25
 /// behaviour of sizing the queue from `buffer_size` (512 KiB pointers per
 /// client) and keeps slow consumers from pinning unbounded memory.
 const MAX_PENDING_MESSAGES: usize = 8192;
+/// Cap on deliveries held behind a client's Receive Maximum.
+/// Beyond this, excess QoS 1/2 deliveries are dropped (with a
+/// warning) instead of growing broker memory without bound when a
+/// subscriber never acknowledges.
+const MAX_PENDING_OUTBOUND_MESSAGES: usize = 8192;
 
 pub struct Session {
     client_id: Option<ClientId>,
@@ -586,11 +591,15 @@ impl Session {
             .unwrap_or(self.session_expiry_interval)
     }
 
-    /// Whether the session state must survive this disconnect:
-    /// not a clean session and a non-zero effective expiry
-    /// (u32::MAX = never expires, for MQTT 3.1.1 persistent).
+    /// Whether the session state must survive this disconnect.
+    /// MQTT 5.0 bases persistence solely on the effective Session
+    /// Expiry Interval: Clean Start discards the *prior* session at
+    /// connect time, but a session created with Clean Start=1 and a
+    /// positive expiry still persists after disconnect. MQTT 3.1.1
+    /// maps clean sessions to expiry 0 and persistent sessions to
+    /// u32::MAX, so the same predicate covers both versions.
     fn session_persists(&self) -> bool {
-        !self.clean_session && self.effective_session_expiry() > 0
+        self.effective_session_expiry() > 0
     }
 
     async fn cleanup(&mut self) {
@@ -604,6 +613,15 @@ impl Session {
                 .as_ref()
                 .and_then(|w| w.properties.will_delay_interval)
                 .unwrap_or(0);
+            // Spec 3.1.3.2.2: the server delays the will until the
+            // Will Delay Interval has passed *or the Session ends,
+            // whichever happens first*. A finite Session Expiry
+            // therefore caps the delay (expiry 0 = publish at once).
+            let effective_will_delay = if self.session_expiry_interval == u32::MAX {
+                will_delay
+            } else {
+                will_delay.min(self.session_expiry_interval)
+            };
             if let Some(will) = &self.will_message {
                 if matches!(self.protocol_version, Some(ProtocolVersion::Mqtt5)) && will_delay > 0 {
                     let will_box = self.will_message.take().expect("will checked above");
@@ -612,8 +630,10 @@ impl Session {
                     let router_timeout = self.message_send_timeout as u64;
                     let sequence = self.connection_seq;
                     tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(will_delay)))
-                            .await;
+                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(
+                            effective_will_delay,
+                        )))
+                        .await;
                         // Reconnected with Clean Start=0 inside the
                         // delay window: the will is cancelled.
                         if state.connection_clean_start_since(&client_id, sequence) == Some(false) {
@@ -626,11 +646,11 @@ impl Session {
                         // A Will Message Expiry shorter than the
                         // delay means the will expires unpublished.
                         if let Some(expiry) = will_box.properties.message_expiry_interval
-                            && will_delay > expiry
+                            && effective_will_delay > expiry
                         {
                             debug!(
                                 "Will for '{}' expired during Will Delay (expiry {}s < delay {}s)",
-                                client_id, expiry, will_delay
+                                client_id, expiry, effective_will_delay
                             );
                             return;
                         }
@@ -675,7 +695,8 @@ impl Session {
                     }
                     None => {}
                 }
-                self.state.remove_session_state(client_id);
+                self.state
+                    .remove_session_state_if_current(client_id, self.generation);
             }
 
             if persists {
@@ -721,7 +742,10 @@ impl Session {
             } else {
                 // Drop any prior stored state (e.g. a session that
                 // reconnected clean): it must not resurrect later.
-                self.state.remove_session_state(client_id);
+                // Generation-conditional: a stale cleanup must not
+                // delete its successor's in-flight state.
+                self.state
+                    .remove_session_state_if_current(client_id, self.generation);
             }
 
             if let Some(generation) = self.generation {
@@ -1322,7 +1346,8 @@ impl Session {
         if clean_start {
             self.state
                 .remove_client_subscriptions_if_current(&actual_client_id, generation);
-            self.state.remove_session_state(&actual_client_id);
+            self.state
+                .remove_session_state_if_current(&actual_client_id, Some(generation));
         }
         self.subscription_count = self.state.subscription_count(&actual_client_id);
 
@@ -1816,6 +1841,13 @@ impl Session {
                 && effective_qos != QoS::AtMostOnce
                 && self.inflight_count() as u16 >= self.receive_maximum
             {
+                if self.pending_outbound.len() >= MAX_PENDING_OUTBOUND_MESSAGES {
+                    warn!(
+                        "Pending outbound backlog full for client '{:?}'; dropping retained delivery to '{}'",
+                        self.client_id, adjusted.topic
+                    );
+                    continue;
+                }
                 self.pending_outbound.push_back(adjusted);
                 continue;
             }
@@ -1849,8 +1881,8 @@ impl Session {
             }
 
             let mut properties = adjusted.properties.clone();
-            self.apply_outbound_alias(&adjusted.topic, &mut properties);
-            let wire_topic = if properties.topic_alias.is_some() {
+            let alias_bound = self.apply_outbound_alias(&adjusted.topic, &mut properties);
+            let wire_topic = if alias_bound {
                 Arc::from("")
             } else {
                 Arc::clone(&adjusted.topic)
@@ -2065,20 +2097,26 @@ impl Session {
     /// Assign (or reuse) an outbound Topic Alias for `topic` when the
     /// client advertised a non-zero Topic Alias Maximum. Mutates the
     /// delivery properties; encoding then emits an empty Topic Name.
+    /// Returns `true` when the alias binding for this topic was
+    /// already established (sent to the client earlier), meaning
+    /// the Topic Name may be omitted. On first assignment the
+    /// caller must send the full Topic Name together with the
+    /// alias so the client can resolve later aliased deliveries
+    /// (3.3.2.3.4).
     fn apply_outbound_alias(
         &mut self,
         topic: &Arc<str>,
         properties: &mut crate::protocol::properties::PublishProperties,
-    ) {
+    ) -> bool {
         if !self.protocol_version.is_some_and(|v| v.is_v5()) || self.topic_alias_maximum == 0 {
-            return;
+            return false;
         }
         if let Some(alias) = self.outbound_topic_aliases.get(topic) {
             properties.topic_alias = Some(*alias);
-            return;
+            return true;
         }
         if (self.outbound_topic_aliases.len() as u16) >= self.topic_alias_maximum {
-            return;
+            return false;
         }
         // Allocate the next free alias in 1..=topic_alias_maximum.
         let mut candidate = self.next_outbound_alias;
@@ -2107,6 +2145,7 @@ impl Session {
         self.outbound_topic_aliases
             .insert(Arc::clone(topic), candidate);
         properties.topic_alias = Some(candidate);
+        false
     }
 
     /// Send deliveries held back by the client's Receive Maximum,
@@ -2123,7 +2162,20 @@ impl Session {
                 break;
             }
             let message = self.pending_outbound.pop_front().expect("checked above");
-            if let Err(e) = self.queue_message_inner(message, false).await {
+            // A held message may have passed its Message Expiry
+            // while awaiting acknowledgements: drop it instead of
+            // delivering stale data, and rewrite the remaining
+            // validity for messages still valid.
+            if message.is_expired_at(now_ms()) {
+                trace!(
+                    "Dropping expired held message for topic '{}'",
+                    message.topic
+                );
+                continue;
+            }
+            let mut message = (*message).clone();
+            message.properties.message_expiry_interval = message.remaining_expiry_secs_at(now_ms());
+            if let Err(e) = self.queue_message_inner(Arc::new(message), false).await {
                 self.flush_write_buf().await;
                 return Err(e);
             }
@@ -2162,6 +2214,13 @@ impl Session {
             && message.qos != QoS::AtMostOnce
             && self.inflight_count() as u16 >= self.receive_maximum
         {
+            if self.pending_outbound.len() >= MAX_PENDING_OUTBOUND_MESSAGES {
+                warn!(
+                    "Pending outbound backlog full for client '{:?}'; dropping QoS {:?} delivery to '{}'",
+                    self.client_id, message.qos, message.topic
+                );
+                return Ok(());
+            }
             self.pending_outbound.push_back(message);
             return Ok(());
         }
@@ -2195,8 +2254,8 @@ impl Session {
         }
 
         let mut properties = message.properties.clone();
-        self.apply_outbound_alias(&message.topic, &mut properties);
-        let wire_topic = if properties.topic_alias.is_some() {
+        let alias_bound = self.apply_outbound_alias(&message.topic, &mut properties);
+        let wire_topic = if alias_bound {
             Arc::from("")
         } else {
             Arc::clone(&message.topic)
@@ -2712,6 +2771,136 @@ mod tests {
         assert!(resumed.clean_session);
         assert_eq!(resumed.keep_alive, 30);
         assert!(state.get_client_sender(&client_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_pending_outbound_backlog_is_bounded() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let stream = TcpStream::from_std(stream).unwrap();
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+
+        let mut session = Session::new(
+            stream,
+            BrokerState::new(),
+            1024,
+            10 * 1024 * 1024,
+            1024 * 1024,
+            100,
+            5,
+            AuthManager::new(),
+            CancellationToken::new(),
+        );
+        session.protocol_version = Some(ProtocolVersion::Mqtt5);
+        session.receive_maximum = 1;
+        session.qos_mut().in_flight_packet_ids.insert(1);
+        let filler = || {
+            Arc::new(Message::new(
+                Arc::from("flood/topic"),
+                Bytes::from_static(b"x"),
+                QoS::AtLeastOnce,
+                false,
+            ))
+        };
+        for _ in 0..MAX_PENDING_OUTBOUND_MESSAGES {
+            session.pending_outbound.push_back(filler());
+        }
+        // At the cap, further held deliveries are dropped, not queued.
+        session.queue_message(filler()).await.unwrap();
+        assert_eq!(
+            session.pending_outbound.len(),
+            MAX_PENDING_OUTBOUND_MESSAGES
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flush_pending_outbound_drops_expired() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let stream = TcpStream::from_std(stream).unwrap();
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+
+        let mut session = Session::new(
+            stream,
+            BrokerState::new(),
+            1024,
+            10 * 1024 * 1024,
+            1024 * 1024,
+            100,
+            5,
+            AuthManager::new(),
+            CancellationToken::new(),
+        );
+        session.protocol_version = Some(ProtocolVersion::Mqtt5);
+        session.receive_maximum = u16::MAX;
+        let mut expired = Message::new(
+            Arc::from("stale/topic"),
+            Bytes::from_static(b"stale"),
+            QoS::AtLeastOnce,
+            false,
+        );
+        expired.properties.message_expiry_interval = Some(1);
+        expired.published_at_ms = now_ms() - 10_000;
+        session.pending_outbound.push_back(Arc::new(expired));
+
+        session.flush_pending_outbound().await.unwrap();
+        assert!(
+            session.pending_outbound.is_empty(),
+            "expired held message must be dropped on flush, not delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_of_stale_session_preserves_successor_session_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (stream, _) = listener.accept().await.unwrap();
+        let _client = client.await.unwrap();
+
+        let state = BrokerState::new();
+        let client_id = "takeover-state".to_string();
+        let mut session = Session::new(
+            stream,
+            state.clone(),
+            1024,
+            10 * 1024 * 1024,
+            1024 * 1024,
+            100,
+            5,
+            AuthManager::new(),
+            CancellationToken::new(),
+        );
+        let gen1 = state.claim_client_generation(&client_id);
+        session.generation = Some(gen1);
+        session.client_id = Some(client_id.clone());
+        session.clean_session = true;
+        let (old_tx, _old_rx) = mpsc::channel(16);
+        session.message_tx = Some(old_tx.clone());
+        state.register_client(client_id.clone(), old_tx);
+
+        // Successor takes over the ID and stores in-flight state.
+        let gen2 = state.claim_client_generation(&client_id);
+        let (new_tx, _new_rx) = mpsc::channel(16);
+        state.register_client(client_id.clone(), new_tx);
+        assert!(state.store_session_state_if_current(
+            client_id.clone(),
+            Some(gen2),
+            SessionState {
+                clean_session: false,
+                ..Default::default()
+            },
+        ));
+
+        session.cleanup().await;
+        assert!(
+            state.get_session_state(&client_id).is_some(),
+            "stale cleanup must not delete successor's session state"
+        );
     }
 
     #[tokio::test]

@@ -361,6 +361,26 @@ mod tests {
     use bytes::Bytes;
     use tempfile::tempdir;
 
+    #[test]
+    fn decode_stored_falls_back_to_legacy_format() {
+        // Bytes written by the pre-5.0 format (four fields only) must
+        // still decode, with default (empty) properties.
+        let legacy = LegacyStoredMessage {
+            topic: "legacy/topic".to_string(),
+            payload: b"old-bytes".to_vec(),
+            qos: 1,
+            retain: true,
+        };
+        let bytes = bincode::serde::encode_to_vec(&legacy, bincode::config::standard()).unwrap();
+        let msg = decode_stored(&bytes).unwrap();
+        assert_eq!(msg.topic.as_ref(), "legacy/topic");
+        assert_eq!(msg.payload.as_ref(), b"old-bytes");
+        assert_eq!(msg.qos, QoS::AtLeastOnce);
+        assert!(msg.retain);
+        assert!(msg.properties.is_empty());
+        assert_eq!(msg.published_at_ms, 0);
+    }
+
     #[tokio::test]
     async fn test_store_and_retrieve_retained() {
         let temp_dir = tempdir().unwrap();

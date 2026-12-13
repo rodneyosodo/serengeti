@@ -933,29 +933,45 @@ async fn v5_topic_alias_inbound_and_outbound() {
     )
     .await;
 
-    // Outbound (broker -> sub): aliases assigned because sub advertised max 4.
-    let mut first_alias = None;
-    for expect_payload in [b"one".as_slice(), b"two".as_slice()] {
-        match sub.recv().await {
-            Packet::Publish {
-                topic,
-                payload,
-                properties,
-                ..
-            } => {
-                assert_eq!(payload.as_ref(), expect_payload);
-                assert!(
-                    topic.is_empty(),
-                    "aliased publish must have empty topic, got {topic:?}"
-                );
-                let alias = properties.topic_alias.expect("outbound alias present");
-                match first_alias {
-                    None => first_alias = Some(alias),
-                    Some(prev) => assert_eq!(prev, alias, "same topic reuses its alias"),
-                }
-            }
-            other => panic!("expected PUBLISH, got {other:?}"),
+    // Outbound (broker -> sub): the first aliased delivery carries the
+    // full Topic Name together with the alias (the binding); only
+    // subsequent deliveries may omit the topic (3.3.2.3.4).
+    match sub.recv().await {
+        Packet::Publish {
+            topic,
+            payload,
+            properties,
+            ..
+        } => {
+            assert_eq!(payload.as_ref(), b"one");
+            assert_eq!(
+                topic.as_ref(),
+                "alias/topic",
+                "first aliased delivery must carry the binding topic name"
+            );
+            assert_eq!(properties.topic_alias, Some(1));
         }
+        other => panic!("expected binding PUBLISH, got {other:?}"),
+    }
+    match sub.recv().await {
+        Packet::Publish {
+            topic,
+            payload,
+            properties,
+            ..
+        } => {
+            assert_eq!(payload.as_ref(), b"two");
+            assert!(
+                topic.is_empty(),
+                "bound alias delivery must have empty topic, got {topic:?}"
+            );
+            assert_eq!(
+                properties.topic_alias,
+                Some(1),
+                "same topic reuses its alias"
+            );
+        }
+        other => panic!("expected aliased PUBLISH, got {other:?}"),
     }
     token.cancel();
 }
@@ -1282,6 +1298,113 @@ async fn v5_will_delay_cancelled_by_clean_start_false_reconnect() {
 
     sub.expect_silence(1800, "will must be cancelled by Clean Start=0 reconnect")
         .await;
+    token.cancel();
+}
+
+#[tokio::test]
+async fn v5_clean_start_with_positive_expiry_still_persists() {
+    let (port, token) = start_broker(10 * 1024 * 1024).await;
+    let props60 = ConnectProperties {
+        session_expiry_interval: Some(60),
+        ..Default::default()
+    };
+    let mut sub = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "clean-persist-sub".into(),
+            clean_start: true,
+            properties: props60.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    sub.expect_connack().await;
+    sub.subscribe(
+        1,
+        vec![SubscriptionRequest::new("cp/topic", QoS::AtLeastOnce)],
+        None,
+    )
+    .await;
+    sub.graceful_disconnect().await;
+    drop(sub);
+
+    let mut pubc = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "cp-pub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    pubc.expect_connack().await;
+    pubc.publish_qos1("cp/topic", b"queued-for-clean-start", 4)
+        .await;
+
+    // Clean Start=1 discarded only the *prior* session at connect;
+    // the session it created persists because expiry is positive.
+    let mut sub2 = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "clean-persist-sub".into(),
+            clean_start: false,
+            properties: props60,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (present, _, _) = sub2.expect_connack().await;
+    assert!(present, "Clean Start=1 + expiry>0 session must persist");
+    match sub2.recv().await {
+        Packet::Publish { payload, .. } => {
+            assert_eq!(payload, Bytes::from_static(b"queued-for-clean-start"))
+        }
+        other => panic!("expected queued PUBLISH, got {other:?}"),
+    }
+    token.cancel();
+}
+
+#[tokio::test]
+async fn v5_will_delay_bounded_by_session_expiry() {
+    let (port, token) = start_broker(10 * 1024 * 1024).await;
+    let mut sub = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "willb-sub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    sub.expect_connack().await;
+    sub.subscribe(
+        1,
+        vec![SubscriptionRequest::new("will/topic", QoS::AtLeastOnce)],
+        None,
+    )
+    .await;
+
+    // Session Expiry absent (= 0): the session ends at disconnect, so
+    // a 5s Will Delay must not hold the will (3.1.3.2.2).
+    let mut willc = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "willb-client".into(),
+            clean_start: false,
+            will: Some(will_message(5)),
+            ..Default::default()
+        },
+    )
+    .await;
+    willc.expect_connack().await;
+    drop(willc);
+
+    match sub.recv_timeout(2000).await {
+        Some(Packet::Publish { payload, .. }) => {
+            assert_eq!(payload, Bytes::from_static(b"gone"));
+        }
+        other => panic!("expected prompt will (bounded by expiry 0), got {other:?}"),
+    }
     token.cancel();
 }
 
@@ -1735,6 +1858,64 @@ fn state_shared_round_robin() {
     }
     assert_eq!(counts.get("m1"), Some(&2));
     assert_eq!(counts.get("m2"), Some(&2));
+}
+
+#[test]
+fn state_shared_distinct_filters_select_independently() {
+    let state = BrokerState::new();
+    state.add_subscription_with_options("$share/g/a/#".into(), "c1".into(), opts(QoS::AtLeastOnce));
+    state.add_subscription_with_options("$share/g/a/b".into(), "c2".into(), opts(QoS::AtLeastOnce));
+    // Distinct (group, filter) shared subscriptions each select one
+    // member for the same matching publish.
+    let targets = state.matching_delivery_targets("a/b", None);
+    let mut ids: Vec<String> = targets.iter().map(|t| t.client_id.to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["c1".to_string(), "c2".to_string()]);
+}
+
+#[test]
+fn state_shared_not_suppressed_by_ordinary_match() {
+    let state = BrokerState::new();
+    state.add_subscription_with_options("shared/topic".into(), "c1".into(), opts(QoS::AtLeastOnce));
+    state.add_subscription_with_options(
+        "$share/g/shared/topic".into(),
+        "c1".into(),
+        opts(QoS::AtLeastOnce),
+    );
+    state.add_subscription_with_options(
+        "$share/g/shared/topic".into(),
+        "c2".into(),
+        opts(QoS::AtLeastOnce),
+    );
+    let targets = state.matching_delivery_targets("shared/topic", None);
+    // c1 gets its ordinary copy; the shared selection (round-robin
+    // starts at c1) is independent and also lands on c1 here.
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().any(|t| t.shared_group.is_none()));
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.shared_group.as_deref() == Some("g"))
+    );
+}
+
+#[test]
+fn state_remove_session_state_if_current_protects_successor() {
+    let state = BrokerState::new();
+    let client = "succ-client".to_string();
+    let gen1 = state.claim_client_generation(&client);
+    let gen2 = state.claim_client_generation(&client);
+    state.store_session_state(
+        client.clone(),
+        SessionState {
+            clean_session: false,
+            ..Default::default()
+        },
+    );
+    assert!(!state.remove_session_state_if_current(&client, Some(gen1)));
+    assert!(state.get_session_state(&client).is_some());
+    assert!(state.remove_session_state_if_current(&client, Some(gen2)));
+    assert!(state.get_session_state(&client).is_none());
 }
 
 #[tokio::test]
