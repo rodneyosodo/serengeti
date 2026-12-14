@@ -3,7 +3,7 @@ REVISION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CREATED ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 DOCKER_IMAGE_NAME_PREFIX ?= ghcr.io/rodneyosodo/serengeti
 
-.PHONY: all clean docker docker_push latest release print-meta
+.PHONY: all clean docker docker_push latest release print-meta wasm wasm-test wasm-bench
 
 all: build
 
@@ -15,6 +15,15 @@ run:
 
 test:
 	cargo test
+
+wasm:
+	cargo build --release --target wasm32-wasip2
+
+wasm-test:
+	bash tests/wasm-smoke.sh
+
+wasm-bench:
+	bash benchmark/wasm-compare.sh
 
 clean:
 	rm -rf target

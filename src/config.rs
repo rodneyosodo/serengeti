@@ -86,6 +86,11 @@ pub struct Config {
         default_value = "./broker.redb"
     )]
     pub storage_path: String,
+    /// Run the in-process broker smoke test (codec, routing, retained
+    /// storage) and exit. Useful inside Wasm sandboxes that deny
+    /// listening sockets.
+    #[arg(long = "self-test", env = "SELF_TEST")]
+    pub self_test: bool,
 }
 
 impl Config {
@@ -122,6 +127,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::TRACE);
@@ -144,6 +150,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::DEBUG);
@@ -166,6 +173,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::INFO);
@@ -188,6 +196,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::WARN);
@@ -210,6 +219,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::ERROR);
@@ -232,6 +242,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::INFO);
@@ -254,6 +265,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            self_test: false,
         };
 
         assert_eq!(config.log_level(), tracing::Level::INFO);

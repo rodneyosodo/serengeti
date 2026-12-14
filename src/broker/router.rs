@@ -23,11 +23,30 @@ enum SendOutcome {
 /// matching Subscription Identifiers are attached, and the Message
 /// Expiry Interval is rewritten to the remaining validity. Returns
 /// `None` for an already-expired message.
-fn adjusted_for(message: &Message, target: &DeliveryTarget, now_ms: u64) -> Option<Arc<Message>> {
+fn adjusted_for(
+    message: &Arc<Message>,
+    target: &DeliveryTarget,
+    now_ms: u64,
+) -> Option<Arc<Message>> {
     if message.is_expired_at(now_ms) {
         return None;
     }
-    let mut adjusted = (*message).clone();
+    // Fast path: when routing would not change any field (delivery
+    // QoS not lowered, RETAIN flag unchanged, no property stripping
+    // or subscription identifiers to apply, expiry rewrite a no-op),
+    // share the original Arc instead of cloning the Message and
+    // allocating a fresh one per subscriber. This is the common
+    // QoS 0 fan-out shape.
+    if (target.options.qos as u8) >= (message.qos as u8)
+        && (target.options.retain_as_published || !message.retain)
+        && target.subscription_identifiers.is_empty()
+        && message.properties.topic_alias.is_none()
+        && message.properties.subscription_identifiers.is_empty()
+        && message.remaining_expiry_secs_at(now_ms) == message.properties.message_expiry_interval
+    {
+        return Some(Arc::clone(message));
+    }
+    let mut adjusted = (**message).clone();
     adjusted.qos = message.qos.min(target.options.qos);
     adjusted.retain = if target.options.retain_as_published {
         message.retain

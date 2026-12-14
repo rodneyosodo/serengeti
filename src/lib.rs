@@ -3,5 +3,8 @@ pub mod broker;
 pub mod config;
 pub mod error;
 pub mod protocol;
+pub mod selftest;
 pub mod storage;
 pub mod utils;
+#[cfg(target_family = "wasm")]
+pub mod wasm_stream;

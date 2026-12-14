@@ -18,7 +18,8 @@ use bytes::BytesMut;
 use std::collections::{HashSet, VecDeque};
 use std::net::TcpStream as StdTcpStream;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(not(target_family = "wasm"))]
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -55,11 +56,42 @@ const MAX_PENDING_MESSAGES: usize = 8192;
 /// subscriber never acknowledges.
 const MAX_PENDING_OUTBOUND_MESSAGES: usize = 8192;
 
-pub struct Session {
+/// Transport a [`Session`] runs over. Native builds use
+/// `tokio::net::TcpStream`; Wasm builds use the std-stream adapter in
+/// `crate::wasm_stream` (Tokio has no `net` feature on Wasm). The
+/// conversion pair bridges the parking lot, which always deals in
+/// plain `std::net::TcpStream`s.
+pub(crate) trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {
+    fn from_std(stream: StdTcpStream) -> std::io::Result<Self>
+    where
+        Self: Sized;
+    fn into_std(self) -> StdTcpStream;
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl SessionStream for TcpStream {
+    fn from_std(stream: StdTcpStream) -> std::io::Result<Self> {
+        TcpStream::from_std(stream)
+    }
+
+    fn into_std(self) -> StdTcpStream {
+        self.into_std()
+            .expect("nonblocking tokio stream can be converted")
+    }
+}
+
+/// Default session transport for the host target.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type DefaultStream = TcpStream;
+/// Default session transport on WebAssembly.
+#[cfg(target_family = "wasm")]
+pub(crate) type DefaultStream = crate::wasm_stream::WasiTcpStream;
+
+pub struct Session<S = DefaultStream> {
     client_id: Option<ClientId>,
     state: BrokerState,
     router: Router,
-    stream: Option<TcpStream>,
+    stream: Option<S>,
     read_buf: BytesMut,
     write_buf: BytesMut,
     message_tx: Option<mpsc::Sender<Arc<Message>>>,
@@ -199,10 +231,11 @@ pub(crate) fn will_from_packet(
     })))
 }
 
-impl Session {
+#[allow(private_bounds)]
+impl<S: SessionStream> Session<S> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        stream: TcpStream,
+        stream: S,
         state: BrokerState,
         buffer_size: usize,
         max_read_buffer_size: usize,
@@ -426,12 +459,7 @@ impl Session {
         // is dropped and recreated on resume instead of being kept alive.
         self.message_tx = None;
         self.message_rx = None;
-        let stream = self
-            .stream
-            .take()
-            .expect("active session has a stream")
-            .into_std()
-            .expect("nonblocking tokio stream can be converted");
+        let stream = S::into_std(self.stream.take().expect("active session has a stream"));
         ParkedSession {
             stream,
             client_id: self
@@ -495,7 +523,7 @@ impl Session {
             .stream
             .set_nonblocking(true)
             .expect("parked stream is nonblocking");
-        let stream = TcpStream::from_std(parked.stream).expect("parked stream is valid");
+        let stream = S::from_std(parked.stream).expect("parked stream is valid");
         Some(Box::new(Self {
             client_id: Some(parked.client_id),
             state,
@@ -545,7 +573,7 @@ impl Session {
     /// CONNECT path (for example, a persistent session with queued messages).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_raw(
-        stream: TcpStream,
+        stream: S,
         read_buf: BytesMut,
         claimed_generation: u64,
         state: BrokerState,
@@ -2766,7 +2794,7 @@ mod tests {
         assert_eq!(parked.client_id, client_id);
         assert!(state.get_client_sender(&client_id).is_none());
 
-        let resumed = Session::resume(
+        let resumed = Session::<TcpStream>::resume(
             parked,
             state.clone(),
             1024,

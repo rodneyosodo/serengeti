@@ -14,16 +14,26 @@ conf = { version = "0.4.5", features = ["completion"] }
 papaya = "0.2.5"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
-socket2 = "0.6"
 libc = "0.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json"] }
 serde_json = "1.0"
-bincode = { version = "2", features = ["serde"] }
-redb = "5.0"
 uuid = { version = "1.29.3", features = ["v7", "zerocopy"] }
+
+# Native targets get the full Tokio stack (TCP, signals, blocking pool).
+# On WebAssembly Tokio only supports sync/macros/io-util/rt/time (see
+# `docs/content/docs/wasm.mdx`): the broker uses a std-stream adapter
+# (`src/wasm_stream.rs`) instead of `tokio::net`, and the mmap-backed
+# Redb storage / socket2 listener setup are unavailable there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1.54.1", features = ["full"] }
+socket2 = "0.6"
+redb = "5.0"
+bincode = { version = "2", features = ["serde"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { version = "1.54.1", features = ["sync", "macros", "io-util", "rt", "time"] }
 
 [dev-dependencies]
 clap_mangen = "0.3.4"

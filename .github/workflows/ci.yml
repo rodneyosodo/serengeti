@@ -102,6 +102,42 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
+  wasm:
+    name: Wasm (wasmtime smoke test)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: wasm32-wasip2,wasm32-wasip1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-wasm-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Wasmtime
+        run: |
+          set -euo pipefail
+          curl -fsSL https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+          wasmtime --version
+
+      - name: Build Wasm and run smoke test
+        run: bash tests/wasm-smoke.sh
+
+      - name: Upload Wasm binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: serengeti-wasm32-wasip2
+          path: target/wasm32-wasip2/release/serengeti.wasm
+          if-no-files-found: error
+
   docker:
     name: Docker build
     runs-on: ubuntu-latest
