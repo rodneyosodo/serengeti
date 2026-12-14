@@ -1,5 +1,7 @@
 use crate::auth::AuthManager;
-use crate::broker::session::{ParkedSession, RunOutcome, Session, will_from_packet};
+#[cfg(target_family = "wasm")]
+use crate::broker::session::SessionStream;
+use crate::broker::session::{DefaultStream, ParkedSession, RunOutcome, Session, will_from_packet};
 use crate::broker::state::{BrokerState, SERVER_RECEIVE_MAXIMUM, SERVER_TOPIC_ALIAS_MAXIMUM};
 use crate::error::MqttError;
 use crate::protocol::packet::{Packet, validate_client_id};
@@ -15,7 +17,6 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -350,6 +351,7 @@ async fn wait_parked(
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64)
             .min(Duration::from_millis(PARK_SWEEP_MS));
         let _ = config;
+        let _ = parked;
         tokio::time::sleep(timeout).await;
         Some(ParkWait {
             ready: Vec::new(),
@@ -461,6 +463,14 @@ async fn parking_loop(config: ParkingConfig) {
                 };
                 dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
             }
+            // A full scan probes every entry, which is the work the
+            // revalidation deadline schedules: advance it here too.
+            // Otherwise (non-Unix/WASI) the deadline stays in the past
+            // forever, the computed wait is always 0 ms, and the loop
+            // rescans parked sockets in a busy spin instead of
+            // sleeping PARK_SWEEP_MS between sweeps.
+            next_revalidate =
+                tokio::time::Instant::now() + Duration::from_millis(PARK_POLL_TIMEOUT_MS);
             continue;
         }
 
@@ -897,7 +907,7 @@ fn send_connack(stream: &mut StdTcpStream, packet: Packet) -> io::Result<()> {
 
 fn promote_idle(parked: ParkedSession, config: ParkingConfig) {
     config.task_tracker.spawn(async move {
-        let Some(session) = Session::resume(
+        let Some(session) = Session::<DefaultStream>::resume(
             parked,
             config.state.clone(),
             config.buffer_size,
@@ -928,7 +938,7 @@ fn promote_idle(parked: ParkedSession, config: ParkingConfig) {
 fn promote_raw(stream: StdTcpStream, read_buf: BytesMut, generation: u64, config: ParkingConfig) {
     config.task_tracker.spawn(async move {
         let _ = stream.set_nonblocking(true);
-        let stream = match TcpStream::from_std(stream) {
+        let stream = match DefaultStream::from_std(stream) {
             Ok(stream) => stream,
             Err(e) => {
                 error!("Failed to resume persistent connection: {}", e);
@@ -1033,7 +1043,7 @@ fn expire(mut parked: ParkedSession, config: ParkingConfig, suppress_will: bool)
     }
 
     config.task_tracker.spawn(async move {
-        if let Some(session) = Session::resume(
+        if let Some(session) = Session::<DefaultStream>::resume(
             parked,
             config.state.clone(),
             config.buffer_size,

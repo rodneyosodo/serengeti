@@ -19,12 +19,20 @@ pub const MAX_OFFLINE_QUEUED_MESSAGES: usize = 8192;
 /// empty inner filter, wildcards in the group name); callers treat
 /// a `$share/`-prefixed filter that returns `None` here as invalid.
 pub fn split_shared_filter(filter: &str) -> Option<(String, String)> {
+    let (group, inner) = split_shared_filter_ref(filter)?;
+    Some((group.to_string(), inner.to_string()))
+}
+
+/// Zero-copy [`split_shared_filter`] for hot paths: borrows both
+/// pieces out of the stored filter instead of allocating two Strings
+/// per filter per publish.
+fn split_shared_filter_ref(filter: &str) -> Option<(&str, &str)> {
     let rest = filter.strip_prefix("$share/")?;
     let (group, inner) = rest.split_once('/')?;
     if group.is_empty() || inner.is_empty() || group.contains('+') || group.contains('#') {
         return None;
     }
-    Some((group.to_string(), inner.to_string()))
+    Some((group, inner))
 }
 
 /// One resolved delivery recipient for a publish: the live sender if
@@ -630,101 +638,163 @@ impl BrokerState {
         sorted_candidates.dedup();
 
         for client_id in sorted_candidates {
-            let mut own_filters: Vec<(String, SubscriptionOptions)> = stored
-                .get(client_id.as_ref())
-                .map(|per_client| {
-                    per_client
-                        .iter()
-                        .map(|(f, o)| (f.clone(), *o))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            own_filters.sort_by(|a, b| a.0.cmp(&b.0));
+            let per_client = stored.get(client_id.as_ref());
+            let is_self = publisher_id == Some(client_id.as_ref());
 
-            let all_entries_exist = !own_filters.is_empty();
             // Legacy fallback: a trie entry with no stored options
             // (direct trie manipulation) behaves as a default sub.
-            let matches: Vec<(Option<String>, String, SubscriptionOptions)> = if all_entries_exist {
-                own_filters
-                    .iter()
-                    .filter_map(|(raw, opts)| {
-                        let (group, inner) = split_shared_filter(raw)
-                            .map(|(g, inner)| (Some(g), inner))
-                            .unwrap_or_else(|| (None, raw.clone()));
-                        if crate::utils::topic_matches(topic, &inner) {
-                            Some((group, inner, *opts))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![(None, topic.to_string(), SubscriptionOptions::default())]
-            };
-            if matches.is_empty() {
+            if per_client.is_none_or(|m| m.is_empty()) {
+                targets.push(DeliveryTarget {
+                    client_id: Arc::clone(&client_id),
+                    sender: clients.get(client_id.as_ref()).cloned(),
+                    options: SubscriptionOptions::default(),
+                    subscription_identifiers: Vec::new(),
+                    shared_group: None,
+                });
                 continue;
             }
+            let per_client = per_client.expect("checked non-empty above");
 
-            let sender = clients.get(client_id.as_ref()).cloned();
-            let ids_of = |subs: &[(Option<String>, String, SubscriptionOptions)]| -> Vec<u32> {
-                let mut ids: Vec<u32> = subs
-                    .iter()
-                    .filter_map(|(_, _, o)| o.subscription_identifier)
-                    .collect();
-                ids.sort_unstable();
-                ids.dedup();
-                ids
-            };
-            let best_of = |subs: &[(Option<String>, String, SubscriptionOptions)]| {
-                subs.iter()
-                    .max_by_key(|(_, _, o)| o.qos as u8)
-                    .map(|(_, _, o)| *o)
-                    .unwrap_or_default()
-            };
+            // Accumulate this client's delivery decisions on borrowed
+            // filters — no per-filter String clones and no intermediate
+            // match Vecs (this runs per candidate per publish).
+            // `best` ties take the later filter in sorted-filter order,
+            // matching the previous max_by_key behaviour.
+            let mut any_match = false;
+            let mut best_nonshared: Option<SubscriptionOptions> = None;
+            let mut nonshared_ids: Vec<u32> = Vec::new();
+            // Per-client shared buckets: (group, inner, best, ids),
+            // indexed by a borrowed-key map so a client with thousands
+            // of distinct shared groups aggregates in O(1) per filter
+            // instead of an O(n) bucket scan per filter (O(n²) total
+            // under the subscription_options read lock).
+            let mut shared_buckets: Vec<(&str, &str, SubscriptionOptions, Vec<u32>)> = Vec::new();
+            let mut shared_index: StdHashMap<(&str, &str), usize> = StdHashMap::new();
+            let mut sender_cache: Option<Option<mpsc::Sender<Arc<Message>>>> = None;
 
-            let non_shared: Vec<_> = matches
-                .iter()
-                .filter(|(g, _, _)| g.is_none())
-                .cloned()
-                .collect();
-            let eligible: Vec<_> = non_shared
-                .iter()
-                .filter(|(_, _, o)| !(o.no_local && publisher_id == Some(client_id.as_ref())))
-                .cloned()
-                .collect();
-            if !eligible.is_empty() {
+            {
+                #[allow(clippy::too_many_arguments)]
+                fn consider<'a>(
+                    raw: &'a str,
+                    opts: &SubscriptionOptions,
+                    topic: &str,
+                    is_self: bool,
+                    any_match: &mut bool,
+                    best_nonshared: &mut Option<SubscriptionOptions>,
+                    nonshared_ids: &mut Vec<u32>,
+                    shared_buckets: &mut Vec<(&'a str, &'a str, SubscriptionOptions, Vec<u32>)>,
+                    shared_index: &mut StdHashMap<(&'a str, &'a str), usize>,
+                ) {
+                    let (group, inner) = match split_shared_filter_ref(raw) {
+                        Some((g, inner)) => (Some(g), inner),
+                        None => (None, raw),
+                    };
+                    if !crate::utils::topic_matches(topic, inner) {
+                        return;
+                    }
+                    *any_match = true;
+                    match group {
+                        None => {
+                            if opts.no_local && is_self {
+                                return;
+                            }
+                            if best_nonshared.is_none_or(|b| (opts.qos as u8) >= (b.qos as u8)) {
+                                *best_nonshared = Some(*opts);
+                            }
+                            if let Some(id) = opts.subscription_identifier {
+                                nonshared_ids.push(id);
+                            }
+                        }
+                        Some(group) => {
+                            if let Some(&idx) = shared_index.get(&(group, inner)) {
+                                let bucket = &mut shared_buckets[idx];
+                                if (opts.qos as u8) >= (bucket.2.qos as u8) {
+                                    bucket.2 = *opts;
+                                }
+                                if let Some(id) = opts.subscription_identifier {
+                                    bucket.3.push(id);
+                                }
+                            } else {
+                                let mut ids = Vec::new();
+                                if let Some(id) = opts.subscription_identifier {
+                                    ids.push(id);
+                                }
+                                shared_index.insert((group, inner), shared_buckets.len());
+                                shared_buckets.push((group, inner, *opts, ids));
+                            }
+                        }
+                    }
+                }
+
+                if per_client.len() == 1 {
+                    // Fast path: one filter (the overwhelmingly common
+                    // case) needs no sorted Vec at all.
+                    let (raw, opts) = per_client.iter().next().expect("len checked");
+                    consider(
+                        raw,
+                        opts,
+                        topic,
+                        is_self,
+                        &mut any_match,
+                        &mut best_nonshared,
+                        &mut nonshared_ids,
+                        &mut shared_buckets,
+                        &mut shared_index,
+                    );
+                } else {
+                    let mut sorted_filters: Vec<(&String, &SubscriptionOptions)> =
+                        per_client.iter().collect();
+                    sorted_filters.sort_by(|a, b| a.0.cmp(b.0));
+                    for (raw, opts) in sorted_filters {
+                        consider(
+                            raw,
+                            opts,
+                            topic,
+                            is_self,
+                            &mut any_match,
+                            &mut best_nonshared,
+                            &mut nonshared_ids,
+                            &mut shared_buckets,
+                            &mut shared_index,
+                        );
+                    }
+                }
+            }
+
+            if !any_match {
+                continue;
+            }
+            if let Some(best) = best_nonshared {
+                nonshared_ids.sort_unstable();
+                nonshared_ids.dedup();
+                let sender =
+                    sender_cache.get_or_insert_with(|| clients.get(client_id.as_ref()).cloned());
                 targets.push(DeliveryTarget {
                     client_id: Arc::clone(&client_id),
                     sender: sender.clone(),
-                    options: best_of(&eligible),
-                    subscription_identifiers: ids_of(&eligible),
+                    options: best,
+                    subscription_identifiers: nonshared_ids,
                     shared_group: None,
                 });
             }
 
             // Shared memberships are independent of the ordinary
             // subscription above: group by (ShareName, inner filter).
-            let mut by_shared: StdHashMap<
-                (String, String),
-                Vec<(Option<String>, String, SubscriptionOptions)>,
-            > = StdHashMap::new();
-            for entry in matches {
-                if let Some(group) = &entry.0 {
-                    by_shared
-                        .entry((group.clone(), entry.1.clone()))
-                        .or_default()
-                        .push(entry);
-                }
-            }
-            for ((group, inner), subs) in by_shared {
+            // Buckets were accumulated borrowed above; the owned key
+            // Strings are allocated only now, only for shared subs.
+            for (group, inner, best, mut ids) in shared_buckets {
+                ids.sort_unstable();
+                ids.dedup();
+                let sender =
+                    sender_cache.get_or_insert_with(|| clients.get(client_id.as_ref()).cloned());
                 shared_groups
-                    .entry((group, inner))
+                    .entry((group.to_string(), inner.to_string()))
                     .or_default()
                     .push(DeliveryTarget {
                         client_id: Arc::clone(&client_id),
                         sender: sender.clone(),
-                        options: best_of(&subs),
-                        subscription_identifiers: ids_of(&subs),
+                        options: best,
+                        subscription_identifiers: ids,
                         shared_group: None,
                     });
             }

@@ -9,10 +9,14 @@ pub mod state;
 pub mod trie;
 
 pub use session::Session;
+#[cfg(target_family = "wasm")]
+pub(crate) use session::SessionStream;
 pub use state::BrokerState;
 
+#[cfg(not(target_family = "wasm"))]
 use socket2::{Domain, Protocol, Socket, Type};
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -62,24 +66,45 @@ impl Broker {
         shutdown_token: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let addr: std::net::SocketAddr = addr.parse()?;
-        let domain = match addr {
-            std::net::SocketAddr::V4(_) => Domain::IPV4,
-            std::net::SocketAddr::V6(_) => Domain::IPV6,
+        // Native: socket2 listener with tuned buffers, converted to a
+        // Tokio listener. Wasm: plain std listener (no socket2/Tokio
+        // net below WASI sockets); buffer tuning and reuse options are
+        // not exposed there, so they are silently skipped.
+        #[cfg(not(target_family = "wasm"))]
+        let listener = {
+            let domain = match addr {
+                std::net::SocketAddr::V4(_) => Domain::IPV4,
+                std::net::SocketAddr::V6(_) => Domain::IPV6,
+            };
+            let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+
+            socket.set_reuse_address(true)?;
+
+            socket.set_recv_buffer_size(buffer_size)?;
+            socket.set_send_buffer_size(buffer_size)?;
+
+            socket.bind(&addr.into())?;
+
+            socket.listen(socket_backlog as i32)?;
+            socket.set_nonblocking(true)?;
+
+            TcpListener::from_std(socket.into())?
         };
-        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-
-        socket.set_reuse_address(true)?;
-
-        socket.set_recv_buffer_size(buffer_size)?;
-        socket.set_send_buffer_size(buffer_size)?;
-
-        socket.bind(&addr.into())?;
-
-        socket.listen(socket_backlog as i32)?;
-        socket.set_nonblocking(true)?;
-
-        let listener = TcpListener::from_std(socket.into())?;
+        #[cfg(target_family = "wasm")]
+        let listener = {
+            let _ = (buffer_size, socket_backlog);
+            let listener = std::net::TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            listener
+        };
         info!("MQTT Broker listening on {}", addr);
+
+        // Wasm sessions poll std sockets via registered wakers; the
+        // ticker that services them must be part of the broker
+        // lifecycle, not the CLI, or embedders calling `run`
+        // directly get sessions that never wake from a pending read.
+        #[cfg(target_family = "wasm")]
+        crate::wasm_stream::spawn_ticker();
 
         let task_tracker = TaskTracker::new();
         // The parking loop runs on a child token so an accept-loop failure
@@ -125,6 +150,7 @@ impl Broker {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
     async fn accept_loop(
         &self,
         listener: &TcpListener,
@@ -150,6 +176,45 @@ impl Broker {
                     info!("Shutdown signal received in accept loop");
                     break;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Wasm accept loop: poll the non-blocking std listener. There is
+    /// no readiness notification for std sockets under WASI, so a
+    /// short sleep between attempts bounds accept latency (and CPU)
+    /// the same way `crate::wasm_stream` busy-polls session sockets.
+    #[cfg(target_family = "wasm")]
+    async fn accept_loop(
+        &self,
+        listener: &std::net::TcpListener,
+        shutdown_token: CancellationToken,
+        park_tx: Arc<IncomingQueue>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Adaptive accept backoff (2 ms → 20 ms cap, reset on accept):
+        // a quiet broker polls its listener 50×/s instead of 500×/s.
+        let mut backoff = std::time::Duration::from_millis(2);
+        loop {
+            if shutdown_token.is_cancelled() {
+                info!("Shutdown signal received in accept loop");
+                break;
+            }
+            match listener.accept() {
+                Ok((socket, client_addr)) => {
+                    backoff = std::time::Duration::from_millis(2);
+                    if let Err(e) = socket.set_nodelay(true) {
+                        debug!("Failed to set TCP_NODELAY for {}: {}", client_addr, e);
+                    }
+                    let _ = socket.set_nonblocking(true);
+                    debug!("New connection from {}", client_addr);
+                    park_tx.push(Incoming::Raw { stream: socket });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(Box::new(e)),
             }
         }
         Ok(())

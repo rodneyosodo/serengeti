@@ -255,9 +255,65 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  wasm:
+    name: Build Wasm binary
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: wasm32-wasip2,wasm32-wasip1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-wasm-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Wasmtime
+        run: |
+          set -euo pipefail
+          version="48.0.11"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${version}/wasmtime-v${version}-x86_64-linux.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/wasmtime-v${version}-x86_64-linux/wasmtime" "$RUNNER_TEMP/bin/wasmtime"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          wasmtime --version
+
+      - name: Build and smoke-test Wasm binary
+        run: bash tests/wasm-smoke.sh
+
+      - name: Stage Wasm binary
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          mkdir -p dist
+          cp target/wasm32-wasip2/release/serengeti.wasm "dist/serengeti-${version}-wasm32-wasip2.wasm"
+          ( cd dist && sha256sum "serengeti-${version}-wasm32-wasip2.wasm" > "serengeti-${version}-wasm32-wasip2.wasm.sha256" )
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: serengeti-wasm
+          path: |
+            dist/serengeti-*-wasm32-wasip2.wasm
+            dist/serengeti-*-wasm32-wasip2.wasm.sha256
+          if-no-files-found: error
+
   release:
     name: Publish GitHub release
-    needs: [package, image]
+    needs: [package, image, wasm]
     runs-on: ubuntu-latest
 
     permissions:
@@ -277,13 +333,20 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Download Wasm binary
+        uses: actions/download-artifact@v8
+        with:
+          pattern: serengeti-wasm
+          path: dist
+          merge-multiple: true
+
       - name: Source archive and checksums
         run: |
           set -euo pipefail
           version="${TAG#v}"
           git archive --format=tar.gz --prefix="serengeti-${version}/" \
             -o "dist/serengeti-${version}-source.tar.gz" HEAD
-          ( cd dist && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS )
+          ( cd dist && sha256sum ./*.tar.gz ./*.zip ./*.wasm > SHA256SUMS )
           cat dist/SHA256SUMS
 
       - name: Create release
@@ -302,6 +365,18 @@ jobs:
           \`\`\`
 
           Multi-platform image: \`${IMAGE}:${version}\` and \`${IMAGE}:latest\` (linux/amd64, linux/arm64).
+
+          ## WebAssembly
+
+          A \`wasm32-wasip2\` component (\`serengeti-${version}-wasm32-wasip2.wasm\`) runs the
+          full MQTT 3.1.1/5.0 broker under Wasmtime with inherited networking:
+
+          \`\`\`sh
+          wasmtime run -S inherit-network -S tcp serengeti-${version}-wasm32-wasip2.wasm --host 127.0.0.1 --port 1883
+          \`\`\`
+
+          Storage is in-memory only on Wasm; see the WebAssembly documentation page for
+          limitations and Wasmer status.
 
           ## Binaries
 
@@ -349,9 +424,9 @@ jobs:
           \`\`\`
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS --clobber
+            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.wasm dist/*.sha256 dist/SHA256SUMS --clobber
           else
-            gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/SHA256SUMS \
+            gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/*.wasm dist/*.sha256 dist/SHA256SUMS \
               --verify-tag \
               --title "serengeti ${version}" \
               --notes-file release-notes.md

@@ -8,4 +8,6 @@ targets = [
   "x86_64-pc-windows-msvc",
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
+  "wasm32-wasip2",
+  "wasm32-wasip1",
 ]

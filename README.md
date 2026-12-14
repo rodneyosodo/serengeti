@@ -34,6 +34,19 @@ cargo run --release -- --enable-auth --auth-file example-auth.json --storage red
 
 Full documentation at [docs](./docs).
 
+## WebAssembly
+
+Serengeti also builds for `wasm32-wasip2` (and `wasm32-wasip1`) and runs as a full MQTT broker under [Wasmtime](https://github.com/bytecodealliance/wasmtime) with inherited networking:
+
+```bash
+rustup target add wasm32-wasip2
+cargo build --release --target wasm32-wasip2
+wasmtime run -S inherit-network -S tcp \
+  target/wasm32-wasip2/release/serengeti.wasm --host 127.0.0.1 --port 1883
+```
+
+Verify any build without network permission with `--self-test`, and run the end-to-end Wasm smoke test (live MQTT traffic under Wasmtime, plus wasip1/Wasmer self-tests when available) with `tests/wasm-smoke.sh`. In-memory storage only on Wasm; see [docs/content/docs/wasm.mdx](./docs/content/docs/wasm.mdx) for Wasmer status, limitations, and benchmarks (`benchmark/wasm-compare.sh`).
+
 ## Development
 
 ```bash

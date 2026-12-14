@@ -1,0 +1,155 @@
+---
+title: WebAssembly
+description: Run Serengeti as a Wasm component under Wasmtime (and the Wasmer status)
+---
+
+Serengeti builds and runs on WebAssembly. The broker is published as a
+`wasm32-wasip2` component (the `wasm32-wasip1` core-module build also
+compiles and is exercised by the smoke test). The whole broker —
+MQTT 3.1.1 and 5.0, QoS 0/1/2, retained messages, authentication —
+is the same code as the native binary; only the transport and a few
+host facilities differ.
+
+## Build
+
+```bash
+rustup target add wasm32-wasip2 wasm32-wasip1
+cargo build --release --target wasm32-wasip2
+# -> target/wasm32-wasip2/release/serengeti.wasm (~1.4 MiB, stripped)
+```
+
+## Run with Wasmtime
+
+Wasmtime is the reference runtime. Listening sockets require the
+inherited-network permission:
+
+```bash
+wasmtime run -S inherit-network -S tcp \
+  target/wasm32-wasip2/release/serengeti.wasm \
+  --host 127.0.0.1 --port 1883 --storage memory
+
+mosquitto_sub -h 127.0.0.1 -p 1883 -t "test/topic" -v &
+mosquitto_pub -h 127.0.0.1 -p 1883 -t "test/topic" -m "Hello"
+```
+
+Configuration works exactly as native: CLI flags, `SERENGETI_*`
+environment variables (pass them with `wasmtime run --env NAME=value`),
+and `--help`.
+
+Verify a build without any network permission using the in-process
+smoke test — it checks the wire codec, subscription routing and
+retained storage, prints progress, and exits 0:
+
+```bash
+wasmtime run target/wasm32-wasip2/release/serengeti.wasm --self-test
+# serengeti self-test: codec round-trip ok
+# serengeti self-test: routing ok
+# serengeti self-test: retained storage ok
+# serengeti self-test passed
+```
+
+The full end-to-end check (self-test, live MQTT traffic over the
+WASI socket, the wasip1 build, and Wasmer when installed) is one
+script:
+
+```bash
+bash tests/wasm-smoke.sh
+```
+
+## Wasmer status
+
+Tested with Wasmer 7.6.0:
+
+| Build           | `--self-test` | Broker listener                                                                                                                                                |
+| --------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wasm32-wasip1` | works         | `TcpListener::bind` returns _operation not supported_ — Wasmer's WASI sockets currently support connecting, not listening, so the broker cannot accept clients |
+| `wasm32-wasip2` | rejected      | Wasmer reports the component-model feature is not enabled for plain `wasmer run`                                                                               |
+
+So today: **Wasmtime + wasip2 for the networked broker**; Wasmer can
+run the wasip1 build's self-test, which is what CI checks when Wasmer
+is present. Revisit when Wasmer ships component support by default
+and listening-socket support in its WASI layer.
+
+## How it works
+
+Tokio has no `net` feature on `target_family = "wasm"` (only `sync`,
+`macros`, `io-util`, `rt` and `time` are supported there), so the
+Wasm build:
+
+- runs on a **current-thread** Tokio runtime with the time driver
+  only (no worker threads exist in the guest);
+- wraps non-blocking `std::net::TcpStream`s in a small
+  `AsyncRead`/`AsyncWrite` adapter (`src/wasm_stream.rs`) with
+  per-stream adaptive backoff: a `WouldBlock` registers the task
+  waker with a wake deadline (2 ms after progress, doubling to a
+  100 ms cap while a stream stays idle), and a ticker task wakes due
+  wakers. Active streams keep ~2 ms readiness latency; idle clients
+  cost 10 wake-ups/s instead of 500/s;
+- reuses the identical parking lot, session, router and protocol
+  code as native — sessions are generic over their stream type;
+- uses a plain `std` listener instead of the socket2-tuned native
+  listener (buffer sizes / reuse options are not exposed by WASI).
+
+## Limitations on Wasm
+
+- **Storage is in-memory only.** The Redb backend (mmap + blocking
+  pool) is native-only; `--storage redb` on Wasm logs a warning and
+  falls back to memory. Retained messages do not survive a restart.
+- **No signal-based graceful shutdown.** There are no SIGINT/SIGTERM
+  handlers in the sandbox; stop the guest from the host. Client
+  sessions still handle DISCONNECT, keep-alive expiry and wills
+  normally while the guest runs.
+- **Busy-poll transport.** WASI std sockets have no readiness
+  notification, so the guest polls with adaptive backoff (see above):
+  up to ~100 ms extra latency for the first packet after a fully idle
+  period on a connection, and higher idle CPU than native (measured
+  below). Native builds keep the kernel-wake `poll(2)` parking path.
+- **Authentication files** work if you mount a directory into the
+  guest (e.g. `wasmtime run --dir . -- ... --enable-auth --auth-file example-auth.json`;
+  `--auth-file` alone does not enable authentication),
+  subject to the runtime's filesystem sandbox.
+- There is no TLS listener in either build today, so nothing is lost
+  there.
+
+## Performance
+
+Measured with the repo's load generator (`benchmark/wasm-compare.sh`
+for a quick native-vs-Wasm check; `benchmark/perf_measure.py` for
+interleaved before/after runs of throughput, idle CPU — 200
+subscribed-but-silent clients — and idle RSS). QoS 0 fan-out,
+1 publisher → 10 subscribers, 20,000 published messages of 64 bytes
+= 200,000 deliveries, median of 3 interleaved rounds:
+
+| Build                     | Delivery before |           Delivery after | Idle CPU before |  Idle CPU after |       Idle RSS @200 |
+| ------------------------- | --------------: | -----------------------: | --------------: | --------------: | ------------------: |
+| Native                    |   554,011 msg/s | **770,896 msg/s** (+39%) |          0.125% |          0.125% |   6.4 MiB → 6.4 MiB |
+| Wasm wasip2 (Wasmtime 51) |   450,514 msg/s | **759,069 msg/s** (+68%) |           16.0% | **3.6%** (−77%) | 22.1 MiB → 22.0 MiB |
+
+All 200,000 deliveries completed in every run. The delivery gains
+come from a clone-free `matching_delivery_targets` traversal
+(borrowed filters instead of per-client String clones/sorts —
+criterion: −19% to −29%) and a router fast path that shares the
+message `Arc` instead of cloning it per subscriber when routing
+changes no field. The Wasm idle-CPU gain is the adaptive poll
+backoff described above; follow-up runs put final Wasm delivery at
+715k–743k msg/s (within noise of 759k, i.e. no throughput regression
+from backing off). Wasm RSS is dominated by the Wasmtime host
+process (JIT + runtime), hence ~22 MiB regardless of guest changes.
+Native RSS at 1,000 idle clients was unchanged (11.6 → 11.9 MiB,
+within noise; idle CPU 0.0% both). Binary sizes: native 2.7 MiB,
+Wasm 1.4 MiB. Cold Wasmtime `--self-test` startup was 0.52 s on
+first run (JIT compile, cached afterwards: 0.02 s).
+
+Reproduce:
+
+```bash
+MESSAGES=20000 bash benchmark/wasm-compare.sh
+python3 benchmark/perf_measure.py \
+  --native OLD:./serengeti-old --native NEW:./target/release/serengeti \
+  --wasm OLD:./serengeti-old.wasm --wasm NEW:./target/wasm32-wasip2/release/serengeti.wasm \
+  --rounds 3
+```
+
+Note the load generator's publisher rate is socket-buffer-bound for
+both builds; the delivery rate (fan-out completion) is the number to
+compare.

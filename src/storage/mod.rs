@@ -1,7 +1,9 @@
+#[cfg(not(target_family = "wasm"))]
 pub mod redb;
 pub mod retained;
 use crate::{error::MqttError, protocol::types::Message};
 use async_trait::async_trait;
+#[cfg(not(target_family = "wasm"))]
 pub use redb::RedbStorage;
 pub use retained::RetainedMemoryStorage;
 use std::sync::Arc;
