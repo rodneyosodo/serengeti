@@ -281,8 +281,13 @@ jobs:
       - name: Install Wasmtime
         run: |
           set -euo pipefail
-          curl -fsSL https://wasmtime.dev/install.sh | bash
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+          version="48.0.11"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${version}/wasmtime-v${version}-x86_64-linux.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/wasmtime-v${version}-x86_64-linux/wasmtime" "$RUNNER_TEMP/bin/wasmtime"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
           wasmtime --version
 
       - name: Build and smoke-test Wasm binary
