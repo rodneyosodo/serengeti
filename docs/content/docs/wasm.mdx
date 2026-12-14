@@ -105,7 +105,8 @@ Wasm build:
   period on a connection, and higher idle CPU than native (measured
   below). Native builds keep the kernel-wake `poll(2)` parking path.
 - **Authentication files** work if you mount a directory into the
-  guest (e.g. `wasmtime run --dir . -- ... --auth-file example-auth.json`),
+  guest (e.g. `wasmtime run --dir . -- ... --enable-auth --auth-file example-auth.json`;
+  `--auth-file` alone does not enable authentication),
   subject to the runtime's filesystem sandbox.
 - There is no TLS listener in either build today, so nothing is lost
   there.

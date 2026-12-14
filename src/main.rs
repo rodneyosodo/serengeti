@@ -50,11 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             builder.with_max_level(config.log_level()).init();
         }
 
-        // Wasm sockets have no readiness notification, so a ticker
-        // task wakes tasks parked on `WouldBlock` reads/writes.
-        #[cfg(target_family = "wasm")]
-        serengeti::wasm_stream::spawn_ticker();
-
+        // The Wasm socket-readiness ticker is started by
+        // `Broker::run` itself (see src/wasm_stream.rs), so library
+        // embedders get serviced sockets too, not just this CLI.
         let address = format!("{}:{}", config.host, config.port);
 
         let storage: Arc<dyn serengeti::storage::RetainedStorage + Send + Sync> =

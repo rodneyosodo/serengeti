@@ -663,8 +663,13 @@ impl BrokerState {
             let mut any_match = false;
             let mut best_nonshared: Option<SubscriptionOptions> = None;
             let mut nonshared_ids: Vec<u32> = Vec::new();
-            // Per-client shared buckets: (group, inner, best, ids).
+            // Per-client shared buckets: (group, inner, best, ids),
+            // indexed by a borrowed-key map so a client with thousands
+            // of distinct shared groups aggregates in O(1) per filter
+            // instead of an O(n) bucket scan per filter (O(n²) total
+            // under the subscription_options read lock).
             let mut shared_buckets: Vec<(&str, &str, SubscriptionOptions, Vec<u32>)> = Vec::new();
+            let mut shared_index: StdHashMap<(&str, &str), usize> = StdHashMap::new();
             let mut sender_cache: Option<Option<mpsc::Sender<Arc<Message>>>> = None;
 
             {
@@ -678,6 +683,7 @@ impl BrokerState {
                     best_nonshared: &mut Option<SubscriptionOptions>,
                     nonshared_ids: &mut Vec<u32>,
                     shared_buckets: &mut Vec<(&'a str, &'a str, SubscriptionOptions, Vec<u32>)>,
+                    shared_index: &mut StdHashMap<(&'a str, &'a str), usize>,
                 ) {
                     let (group, inner) = match split_shared_filter_ref(raw) {
                         Some((g, inner)) => (Some(g), inner),
@@ -700,10 +706,8 @@ impl BrokerState {
                             }
                         }
                         Some(group) => {
-                            if let Some(bucket) = shared_buckets
-                                .iter_mut()
-                                .find(|(g, i, _, _)| *g == group && *i == inner)
-                            {
+                            if let Some(&idx) = shared_index.get(&(group, inner)) {
+                                let bucket = &mut shared_buckets[idx];
                                 if (opts.qos as u8) >= (bucket.2.qos as u8) {
                                     bucket.2 = *opts;
                                 }
@@ -715,6 +719,7 @@ impl BrokerState {
                                 if let Some(id) = opts.subscription_identifier {
                                     ids.push(id);
                                 }
+                                shared_index.insert((group, inner), shared_buckets.len());
                                 shared_buckets.push((group, inner, *opts, ids));
                             }
                         }
@@ -734,6 +739,7 @@ impl BrokerState {
                         &mut best_nonshared,
                         &mut nonshared_ids,
                         &mut shared_buckets,
+                        &mut shared_index,
                     );
                 } else {
                     let mut sorted_filters: Vec<(&String, &SubscriptionOptions)> =
@@ -749,6 +755,7 @@ impl BrokerState {
                             &mut best_nonshared,
                             &mut nonshared_ids,
                             &mut shared_buckets,
+                            &mut shared_index,
                         );
                     }
                 }

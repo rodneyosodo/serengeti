@@ -99,6 +99,13 @@ impl Broker {
         };
         info!("MQTT Broker listening on {}", addr);
 
+        // Wasm sessions poll std sockets via registered wakers; the
+        // ticker that services them must be part of the broker
+        // lifecycle, not the CLI, or embedders calling `run`
+        // directly get sessions that never wake from a pending read.
+        #[cfg(target_family = "wasm")]
+        crate::wasm_stream::spawn_ticker();
+
         let task_tracker = TaskTracker::new();
         // The parking loop runs on a child token so an accept-loop failure
         // can stop it (and join it) before `run` returns, instead of

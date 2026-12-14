@@ -37,24 +37,58 @@ wasmtime run "$WASM" --self-test >/dev/null
 end_ns=$(date +%s%N)
 awk -v s="$start_ns" -v e="$end_ns" 'BEGIN { printf "wasm self-test wall: %.3f s\n", (e - s) / 1e9 }'
 
+port_occupied() {
+  python3 -c "
+import socket,sys
+s=socket.socket()
+sys.exit(0 if s.connect_ex(('127.0.0.1', $1)) == 0 else 1)
+" 2>/dev/null
+}
+
 run_case() {
   local name="$1" port="$2"; shift 2
   echo "==> [$name] broker on port $port"
+  # Reject an occupied port up front so the readiness probe cannot
+  # succeed against a foreign broker while this one dies on bind.
+  if port_occupied "$port"; then
+    echo "wasm-compare: FAIL: port $port already occupied" >&2
+    return 1
+  fi
   "$@" --host 127.0.0.1 --port "$port" --storage memory >/tmp/serengeti-"$name".log 2>&1 &
   local pid=$!
-  trap "kill $pid 2>/dev/null || true" RETURN
+  # Always reap the broker, including on failure paths below.
+  trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" RETURN
+  local ready=0
   for _ in $(seq 1 100); do
-    if python3 -c "
-import socket,sys
-s=socket.socket()
-sys.exit(0 if s.connect_ex(('127.0.0.1', $port)) == 0 else 1)
-" 2>/dev/null; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "wasm-compare: FAIL: [$name] broker exited before readiness:" >&2
+      cat /tmp/serengeti-"$name".log >&2
+      return 1
+    fi
+    if port_occupied "$port"; then ready=1; break; fi
     sleep 0.2
   done
+  if [ "$ready" != "1" ]; then
+    echo "wasm-compare: FAIL: [$name] broker did not listen on port $port within 20s:" >&2
+    cat /tmp/serengeti-"$name".log >&2
+    return 1
+  fi
+  kill -0 "$pid" 2>/dev/null || {
+    echo "wasm-compare: FAIL: [$name] broker exited right after readiness" >&2
+    cat /tmp/serengeti-"$name".log >&2
+    return 1
+  }
+  # No `|| true`: with pipefail (set above) a failed loadgen run —
+  # nonzero exit or no RESULT line — must fail this script.
   ./target/release/examples/loadgen throughput \
     --host 127.0.0.1 --port "$port" \
     --publishers "$PUBLISHERS" --subscribers "$SUBSCRIBERS" \
-    --messages "$MESSAGES" --payload "$PAYLOAD" | tee /tmp/loadgen-"$name".log | grep RESULT || true
+    --messages "$MESSAGES" --payload "$PAYLOAD" | tee /tmp/loadgen-"$name".log | grep RESULT
+  kill -0 "$pid" 2>/dev/null || {
+    echo "wasm-compare: FAIL: [$name] broker exited during the workload" >&2
+    cat /tmp/serengeti-"$name".log >&2
+    return 1
+  }
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   trap - RETURN

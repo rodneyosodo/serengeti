@@ -463,6 +463,14 @@ async fn parking_loop(config: ParkingConfig) {
                 };
                 dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
             }
+            // A full scan probes every entry, which is the work the
+            // revalidation deadline schedules: advance it here too.
+            // Otherwise (non-Unix/WASI) the deadline stays in the past
+            // forever, the computed wait is always 0 ms, and the loop
+            // rescans parked sockets in a busy spin instead of
+            // sleeping PARK_SWEEP_MS between sweeps.
+            next_revalidate =
+                tokio::time::Instant::now() + Duration::from_millis(PARK_POLL_TIMEOUT_MS);
             continue;
         }
 

@@ -99,12 +99,18 @@ def main():
     tlen = struct.unpack(">H", body[:2])[0]
     topic = body[2 : 2 + tlen].decode()
     off = 2 + tlen
-    if (t >> 1) & 3:
-        off += 2  # packet id
+    # The subscription granted QoS 1 and the publisher used QoS 1, so
+    # the delivery must be QoS 1 carrying a packet identifier; a QoS
+    # downgrade on the wire must fail here, not slip through to the
+    # broker's tolerant PUBACK handling.
+    delivery_qos = (t >> 1) & 3
+    assert delivery_qos == 1, f"expected QoS 1 delivery, got QoS {delivery_qos}"
+    delivery_packet_id = struct.unpack(">H", body[off : off + 2])[0]
+    off += 2
     got = body[off:]
-    print(f"DELIVERED topic={topic} payload={got!r}")
+    print(f"DELIVERED topic={topic} qos={delivery_qos} packet_id={delivery_packet_id} payload={got!r}")
     assert topic == "wasm/topic" and got == payload
-    sub.sendall(packet(0x40, struct.pack(">H", 1)))  # PUBACK (QoS 1 delivery)
+    sub.sendall(packet(0x40, struct.pack(">H", delivery_packet_id)))  # PUBACK
 
     # Retained QoS 0 publish (5.0 properties length 0), then a late
     # subscriber must receive it with the RETAIN flag set.

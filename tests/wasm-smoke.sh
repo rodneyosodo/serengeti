@@ -13,7 +13,8 @@
 #      support listening; see docs/content/docs/wasm.mdx).
 #
 # Environment knobs:
-#   WASM_PROFILE   cargo profile     (default: release)
+#   WASM_PROFILE   cargo profile: release | debug | dev (default: release;
+#                  dev is an alias for debug, Cargo's directory name)
 #   WASM_SMOKE_PORT broker port     (default: 11899)
 #   SERENGETI_WASM prebuilt .wasm   (default: build into target/)
 #   SKIP_WASMER=1  skip the Wasmer section even if installed
@@ -25,12 +26,25 @@ PROFILE="${WASM_PROFILE:-release}"
 TARGET="${WASM_TARGET:-wasm32-wasip2}"
 PORT="${WASM_SMOKE_PORT:-11899}"
 WASMTIME="${WASMTIME:-wasmtime}"
-PROFILE_FLAG=""
-if [ "$PROFILE" != "debug" ]; then
-  PROFILE_FLAG="--$PROFILE"
-fi
 
 fail() { echo "wasm-smoke: FAIL: $*" >&2; exit 1; }
+
+# Map the requested profile to a Cargo flag and to the directory
+# Cargo actually writes artifacts into (dev profile -> debug/ dir;
+# there is no `--dev` flag).
+case "$PROFILE" in
+  release)
+    PROFILE_FLAG="--release"
+    PROFILE_DIR="release"
+    ;;
+  debug | dev)
+    PROFILE_FLAG=""
+    PROFILE_DIR="debug"
+    ;;
+  *)
+    fail "WASM_PROFILE='$PROFILE' not supported (accepted values: release, debug, dev)"
+    ;;
+esac
 
 command -v "$WASMTIME" >/dev/null 2>&1 || fail "wasmtime not found (set WASMTIME=... or install Wasmtime)"
 
@@ -41,7 +55,7 @@ if [ -n "${SERENGETI_WASM:-}" ]; then
 else
   echo "==> cargo build --target $TARGET $PROFILE_FLAG"
   cargo build --target "$TARGET" $PROFILE_FLAG --locked
-  WASM="target/$TARGET/$PROFILE/serengeti.wasm"
+  WASM="target/$TARGET/$PROFILE_DIR/serengeti.wasm"
 fi
 [ -f "$WASM" ] || fail "wasm binary not found at $WASM"
 ls -lh "$WASM"
@@ -56,21 +70,37 @@ echo "==> [2/4] wasmtime broker on 127.0.0.1:$PORT + MQTT smoke client"
 "$WASMTIME" run -S inherit-network -S tcp "$WASM" \
   --host 127.0.0.1 --port "$PORT" --storage memory >"$BROKER_LOG" 2>&1 &
 BROKER_PID=$!
-cleanup() { kill "$BROKER_PID" 2>/dev/null || true; }
+cleanup() {
+  kill "$BROKER_PID" 2>/dev/null || true
+  wait "$BROKER_PID" 2>/dev/null || true
+}
 trap cleanup EXIT
 
+# The launched broker must own the listener: a connect probe alone
+# would also succeed against some other process already on $PORT
+# while our broker died on bind. Require the child alive before
+# accepting readiness, and fail if it never becomes ready.
+READY=0
 for _ in $(seq 1 50); do
+  kill -0 "$BROKER_PID" 2>/dev/null \
+    || { cat "$BROKER_LOG"; fail "broker exited before becoming ready (see log above)"; }
   if python3 -c "
 import socket,sys
 s=socket.socket()
 sys.exit(0 if s.connect_ex(('127.0.0.1', $PORT)) == 0 else 1)
 " 2>/dev/null; then
+    READY=1
     break
   fi
   sleep 0.2
 done
+[ "$READY" = "1" ] || { cat "$BROKER_LOG"; fail "broker did not listen on port $PORT within 10s"; }
+kill -0 "$BROKER_PID" 2>/dev/null \
+  || { cat "$BROKER_LOG"; fail "broker exited right after readiness (another process may own port $PORT)"; }
 
 python3 tests/wasm-mqtt-smoke.py "$PORT" || { cat "$BROKER_LOG"; fail "MQTT smoke client failed"; }
+kill -0 "$BROKER_PID" 2>/dev/null \
+  || { cat "$BROKER_LOG"; fail "broker exited during the MQTT smoke test"; }
 cleanup
 trap - EXIT
 print_log_tail=$(tail -5 "$BROKER_LOG" || true)
@@ -79,7 +109,7 @@ echo "$print_log_tail"
 
 echo "==> [3/4] wasip1 self-test under wasmtime"
 cargo build --target wasm32-wasip1 $PROFILE_FLAG --locked
-WASM1="target/wasm32-wasip1/$PROFILE/serengeti.wasm"
+WASM1="target/wasm32-wasip1/$PROFILE_DIR/serengeti.wasm"
 "$WASMTIME" run "$WASM1" --self-test | tee /tmp/serengeti-wasm1-selftest.log
 grep -q "serengeti self-test passed" /tmp/serengeti-wasm1-selftest.log \
   || fail "wasmtime wasip1 self-test did not pass"

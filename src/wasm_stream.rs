@@ -80,7 +80,15 @@ fn wake_due() -> Option<Instant> {
 /// with every stream backed off, the ticker itself wakes ~50×/s
 /// instead of 1000×/s, which matters because each guest sleep/wake
 /// cycle is a host transition under Wasmtime.
+///
+/// Idempotent: only the first call spawns a ticker, so both the CLI
+/// and embedders calling `Broker::run` directly (possibly several
+/// brokers in one runtime) share exactly one servicing task.
 pub fn spawn_ticker() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     tokio::spawn(async move {
         loop {
             let next = wake_due();
@@ -104,11 +112,16 @@ pub struct WasiTcpStream {
 }
 
 impl WasiTcpStream {
-    pub fn new(stream: StdTcpStream) -> Self {
-        Self {
+    /// Wrap a std stream for async polling. The stream is put into
+    /// non-blocking mode first: a blocking stream would stall the
+    /// whole current-thread runtime (ticker and timers included) on
+    /// its first empty read instead of returning `Poll::Pending`.
+    pub fn new(stream: StdTcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
             inner: stream,
             backoff: BACKOFF_BASE,
-        }
+        })
     }
 
     pub fn into_inner(self) -> StdTcpStream {
@@ -128,8 +141,7 @@ impl WasiTcpStream {
 
 impl SessionStream for WasiTcpStream {
     fn from_std(stream: StdTcpStream) -> io::Result<Self> {
-        stream.set_nonblocking(true)?;
-        Ok(Self::new(stream))
+        Self::new(stream)
     }
 
     fn into_std(self) -> StdTcpStream {

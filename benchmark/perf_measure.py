@@ -73,19 +73,40 @@ def read_packet(s):
     return first[0], body
 
 
+def port_occupied(port):
+    s = socket.socket()
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+
+
+def require_alive(proc, cmd, when):
+    if proc.poll() is not None:
+        raise RuntimeError(
+            f"broker exited {when} rc={proc.returncode} "
+            f"(another process may own the port): {cmd}"
+        )
+
+
 def start_broker(cmd, port):
+    # Reject an already-occupied port up front: otherwise the
+    # readiness probe below can succeed against a foreign broker
+    # while the selected binary dies on bind, and the workload
+    # would silently measure the wrong process.
+    if port_occupied(port):
+        raise RuntimeError(f"port {port} already occupied before launching: {cmd}")
     proc = subprocess.Popen(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=REPO
     )
     deadline = time.time() + 30
     while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"broker exited early rc={proc.returncode}: {cmd}")
-        s = socket.socket()
-        if s.connect_ex(("127.0.0.1", port)) == 0:
-            s.close()
+        require_alive(proc, cmd, "before readiness")
+        if port_occupied(port):
+            # The child may have died on bind just after a foreign
+            # listener answered; re-verify ownership before trusting it.
+            require_alive(proc, cmd, "right after readiness")
             return proc
-        s.close()
         time.sleep(0.1)
     proc.kill()
     raise RuntimeError(f"broker did not listen on {port}: {cmd}")
@@ -133,6 +154,7 @@ def run_throughput(cmd_prefix, port, messages):
         kv = dict(
             part.split("=", 1) for part in result[-1].split()[1:] if "=" in part
         )
+        require_alive(proc, cmd_prefix, "during the throughput workload")
         return {
             "delivery_msg_per_sec": float(kv["delivery_msg_per_sec"]),
             "published": int(kv["published"]),
@@ -148,7 +170,10 @@ def run_idle(cmd_prefix, port, clients, hold_seconds):
     try:
         for i in range(clients):
             s = socket.create_connection(("127.0.0.1", port), timeout=10)
-            body = b"\x00\x04MQTT" + bytes([4, 0x02]) + struct.pack(">H", 60)
+            # keepalive=0 disables the broker keepalive deadline, so
+            # silent clients stay connected for any --idle-seconds
+            # window (60s would expire them at ~90s and skew CPU/RSS).
+            body = b"\x00\x04MQTT" + bytes([4, 0x02]) + struct.pack(">H", 0)
             pkt = bytes([0x10]) + enc_len(len(body) + len(enc_str(f"idle-{i}"))) + body + enc_str(f"idle-{i}")
             s.sendall(pkt)
             t, _ = read_packet(s)
@@ -169,6 +194,7 @@ def run_idle(cmd_prefix, port, clients, hold_seconds):
         t1 = time.monotonic()
         hz = os.sysconf("SC_CLK_TCK")
         cpu_pct = (c1 - c0) / hz / (t1 - t0) * 100.0
+        require_alive(proc, cmd_prefix, "during the idle workload")
         return {"idle_cpu_pct": round(cpu_pct, 3), "idle_rss_kib": rss, "clients": clients}
     finally:
         for s in socks:
