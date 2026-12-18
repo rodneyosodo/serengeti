@@ -86,6 +86,16 @@ pub struct Config {
         default_value = "./broker.redb"
     )]
     pub storage_path: String,
+    /// Tokio worker threads for the native multi-threaded runtime;
+    /// 0 picks the default for this host. Ignored on WebAssembly,
+    /// which is single-threaded.
+    #[arg(
+        short = 'w',
+        long = "worker-threads",
+        env = "WORKER_THREADS",
+        default_value = "0"
+    )]
+    pub worker_threads: usize,
     /// Run the in-process broker smoke test (codec, routing, retained
     /// storage) and exit. Useful inside Wasm sandboxes that deny
     /// listening sockets.
@@ -127,6 +137,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 
@@ -150,6 +161,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 
@@ -173,6 +185,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 
@@ -196,6 +209,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 
@@ -219,6 +233,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 
@@ -242,6 +257,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 
@@ -265,6 +281,7 @@ mod tests {
             auth_file: "auth.json".to_string(),
             storage: "memory".to_string(),
             storage_path: "./broker.redb".to_string(),
+            worker_threads: 0,
             self_test: false,
         };
 

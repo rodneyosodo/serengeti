@@ -181,10 +181,9 @@ impl Broker {
         Ok(())
     }
 
-    /// Wasm accept loop: poll the non-blocking std listener. There is
-    /// no readiness notification for std sockets under WASI, so a
-    /// short sleep between attempts bounds accept latency (and CPU)
-    /// the same way `crate::wasm_stream` busy-polls session sockets.
+    /// Wasm accept loop: accept from the non-blocking std listener and,
+    /// when none is pending, wait for the reactor in `crate::wasm_stream`
+    /// to report the listener readable (no fixed-interval polling).
     #[cfg(target_family = "wasm")]
     async fn accept_loop(
         &self,
@@ -192,9 +191,8 @@ impl Broker {
         shutdown_token: CancellationToken,
         park_tx: Arc<IncomingQueue>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // Adaptive accept backoff (2 ms → 20 ms cap, reset on accept):
-        // a quiet broker polls its listener 50×/s instead of 500×/s.
-        let mut backoff = std::time::Duration::from_millis(2);
+        use std::os::fd::AsRawFd;
+        let listener_fd = listener.as_raw_fd();
         loop {
             if shutdown_token.is_cancelled() {
                 info!("Shutdown signal received in accept loop");
@@ -202,7 +200,7 @@ impl Broker {
             }
             match listener.accept() {
                 Ok((socket, client_addr)) => {
-                    backoff = std::time::Duration::from_millis(2);
+                    crate::wasm_stream::note_progress();
                     if let Err(e) = socket.set_nodelay(true) {
                         debug!("Failed to set TCP_NODELAY for {}: {}", client_addr, e);
                     }
@@ -211,8 +209,7 @@ impl Broker {
                     park_tx.push(Incoming::Raw { stream: socket });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(std::time::Duration::from_millis(20));
+                    crate::wasm_stream::readable(listener_fd).await;
                 }
                 Err(e) => return Err(Box::new(e)),
             }

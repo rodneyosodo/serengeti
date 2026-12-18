@@ -23,6 +23,7 @@ Configure Serengeti using command-line arguments or environment variables prefix
 | `--auth-file`                | `-A`  | `SERENGETI_AUTH_FILE`                | `auth.json`     | Auth configuration file                     |
 | `--storage`                  | `-s`  | `SERENGETI_STORAGE`                  | `memory`        | Storage backend (memory or redb)            |
 | `--storage-path`             | `-S`  | `SERENGETI_STORAGE_PATH`             | `./broker.redb` | Storage file path                           |
+| `--worker-threads`           | `-w`  | `SERENGETI_WORKER_THREADS`           | `0`             | Tokio worker threads; 0 = half the CPUs available to the process (cgroup-aware, minimum 1). Native only |
 
 ---
 
