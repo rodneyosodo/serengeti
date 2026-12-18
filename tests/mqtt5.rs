@@ -1808,6 +1808,71 @@ async fn rumqttc_v5_interop() {
     token.cancel();
 }
 
+#[tokio::test]
+async fn overlapping_subscriptions_deliver_once_end_to_end() {
+    let (port, token) = start_broker(10 * 1024 * 1024).await;
+    let mut sub = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "ov-sub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    sub.expect_connack().await;
+    let filters = ["ov/#", "ov/+", "ov/x"];
+    let reason_codes = sub
+        .subscribe(
+            1,
+            filters
+                .iter()
+                .map(|filter| SubscriptionRequest {
+                    topic_filter: (*filter).into(),
+                    options: SubscriptionOptions {
+                        qos: QoS::AtMostOnce,
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            None,
+        )
+        .await;
+    assert_eq!(reason_codes, vec![0, 0, 0]);
+
+    let mut publisher = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "ov-pub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    publisher.expect_connack().await;
+    publisher
+        .publish(
+            "ov/x",
+            b"once",
+            QoS::AtMostOnce,
+            false,
+            None,
+            Default::default(),
+        )
+        .await;
+
+    match sub.recv().await {
+        Packet::Publish { topic, payload, .. } => {
+            assert_eq!(topic.as_ref(), "ov/x");
+            assert_eq!(payload.as_ref(), b"once");
+        }
+        other => panic!("expected PUBLISH, got {other:?}"),
+    }
+    sub.expect_silence(400, "overlapping filters must deliver one copy")
+        .await;
+    token.cancel();
+}
+
 // ---------------------------------------------------------------------------
 // BrokerState direct semantics
 // ---------------------------------------------------------------------------
