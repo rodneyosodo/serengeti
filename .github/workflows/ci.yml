@@ -49,6 +49,11 @@ jobs:
       - name: Test
         run: cargo test --all-targets --locked
 
+      - name: Integration tests (multi-thread broker runtime)
+        run: cargo test --test mqtt5 --locked
+        env:
+          SERENGETI_TEST_WORKERS: "4"
+
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 

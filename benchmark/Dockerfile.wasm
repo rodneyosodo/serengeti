@@ -1,0 +1,48 @@
+# Serengeti's wasm32-wasip2 build running under Wasmtime, for benchmarking
+# the WebAssembly build alongside the native image and other brokers.
+#
+#   docker build -f benchmark/Dockerfile.wasm -t serengeti-wasm .
+FROM rust:1.100-alpine AS builder
+
+WORKDIR /app
+
+RUN apk add --no-cache musl-dev && rustup target add wasm32-wasip2
+
+COPY Cargo.toml Cargo.lock ./
+COPY src/ ./src/
+COPY benches/ ./benches/
+COPY examples/ ./examples/
+
+RUN cargo build --release --locked --target wasm32-wasip2
+
+FROM debian:trixie-slim
+
+ARG WASMTIME_VERSION=51.0.1
+ARG TARGETARCH=amd64
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl xz-utils; \
+    case "$TARGETARCH" in \
+      amd64) arch=x86_64 ;; \
+      arm64) arch=aarch64 ;; \
+      *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    dir="wasmtime-v${WASMTIME_VERSION}-${arch}-linux"; \
+    curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/${dir}.tar.xz" \
+      | tar -xJ -C /usr/local/bin --strip-components=1 "${dir}/wasmtime"; \
+    apt-get purge -y curl xz-utils; \
+    apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*; \
+    wasmtime --version
+
+WORKDIR /app
+
+COPY --from=builder /app/target/wasm32-wasip2/release/serengeti.wasm /app/serengeti.wasm
+
+# Compile ahead of time so the container does not JIT the module at startup.
+RUN wasmtime compile -o /app/serengeti.cwasm /app/serengeti.wasm
+
+EXPOSE 1883
+
+ENTRYPOINT ["wasmtime", "run", "--allow-precompiled", "-S", "inherit-network", "-S", "tcp", "/app/serengeti.cwasm", "--host", "0.0.0.0", "--port", "1883"]

@@ -79,12 +79,15 @@ Wasm build:
 - runs on a **current-thread** Tokio runtime with the time driver
   only (no worker threads exist in the guest);
 - wraps non-blocking `std::net::TcpStream`s in a small
-  `AsyncRead`/`AsyncWrite` adapter (`src/wasm_stream.rs`) with
-  per-stream adaptive backoff: a `WouldBlock` registers the task
-  waker with a wake deadline (2 ms after progress, doubling to a
-  100 ms cap while a stream stays idle), and a ticker task wakes due
-  wakers. Active streams keep ~2 ms readiness latency; idle clients
-  cost 10 wake-ups/s instead of 500/s;
+  `AsyncRead`/`AsyncWrite` adapter (`src/wasm_stream.rs`) driven by
+  one reactor task: a `WouldBlock` registers the socket's fd and the
+  task waker, and the reactor waits in `poll()` (wasi-libc maps it
+  onto `wasi:io/poll`) on every registered fd — session streams, the
+  listener and parked connections — waking a task as soon as its
+  socket is ready. The guest is single-threaded, so the reactor only
+  blocks when no socket made progress since its previous turn, and
+  for at most 200 ms; otherwise it takes a zero-timeout snapshot and
+  yields;
 - reuses the identical parking lot, session, router and protocol
   code as native — sessions are generic over their stream type;
 - uses a plain `std` listener instead of the socket2-tuned native
@@ -99,10 +102,14 @@ Wasm build:
   handlers in the sandbox; stop the guest from the host. Client
   sessions still handle DISCONNECT, keep-alive expiry and wills
   normally while the guest runs.
-- **Busy-poll transport.** WASI std sockets have no readiness
-  notification, so the guest polls with adaptive backoff (see above):
-  up to ~100 ms extra latency for the first packet after a fully idle
-  period on a connection, and higher idle CPU than native (measured
+- **Timer precision while idle.** While the broker is completely
+  idle the reactor blocks in `poll()` for up to 200 ms, and guest
+  timers cannot fire during that block, so keep-alive expiry, will
+  delay and idle-session parking can run up to 200 ms late. Socket
+  readiness is not delayed: a ready socket ends the block at once.
+- **`poll()` cost scales with sockets.** WASI's `poll` builds a host
+  pollable per fd on every call, so each reactor turn costs O(open
+  sockets); idle and setup CPU remain higher than native (measured
   below). Native builds keep the kernel-wake `poll(2)` parking path.
 - **Authentication files** work if you mount a directory into the
   guest (e.g. `wasmtime run --dir . -- ... --enable-auth --auth-file example-auth.json`;
@@ -130,10 +137,13 @@ come from a clone-free `matching_delivery_targets` traversal
 (borrowed filters instead of per-client String clones/sorts —
 criterion: −19% to −29%) and a router fast path that shares the
 message `Arc` instead of cloning it per subscriber when routing
-changes no field. The Wasm idle-CPU gain is the adaptive poll
-backoff described above; follow-up runs put final Wasm delivery at
-715k–743k msg/s (within noise of 759k, i.e. no throughput regression
-from backing off). Wasm RSS is dominated by the Wasmtime host
+changes no field. The Wasm idle-CPU gain in that table came from an
+adaptive poll backoff, since replaced by the `poll()` reactor
+described above: against that backoff build, the reactor cut Wasm
+idle CPU at 1,000 idle clients from ~6.5% to ~0.6% of a core, raised
+fan-out delivery by ~25%, and raised connection churn from ~1,350 to
+~18,800 connections/s, at the cost of ~0.8 KiB more RSS per parked
+connection (Wasmtime's per-fd pollables, mostly host-side). Wasm RSS is dominated by the Wasmtime host
 process (JIT + runtime), hence ~22 MiB regardless of guest changes.
 Native RSS at 1,000 idle clients was unchanged (11.6 → 11.9 MiB,
 within noise; idle CPU 0.0% both). Binary sizes: native 2.7 MiB,

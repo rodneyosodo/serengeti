@@ -45,6 +45,7 @@ fi
 
 if [[ $# -eq 0 ]]; then
     set -- bench-serengeti:5100:serengeti-benchmark-serengeti \
+        bench-serengeti-wasm:5125:serengeti-benchmark-serengeti-wasm \
         bench-nanomq:5101:serengeti-benchmark-nanomq \
         bench-mosquitto:5104:serengeti-benchmark-mosquitto \
         bench-rumqttd:5107:serengeti-benchmark-rumqttd \
@@ -63,7 +64,7 @@ rss_container() {
     for p in /proc/[0-9]*; do
       c=$(cat "$p/comm" 2>/dev/null) || continue
       case "$c" in
-        serengeti|nanomq|mosquitto|rumqttd|beam.smp|java|hivemq|fluxmq)
+        serengeti|wasmtime|nanomq|mosquitto|rumqttd|beam.smp|java|hivemq|fluxmq)
           awk "/VmRSS/{print \$2}" "$p/status"
           exit 0
           ;;

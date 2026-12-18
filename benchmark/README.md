@@ -82,6 +82,8 @@ cargo build --release --example loadgen
 
 Tunables: `MESSAGES`, `RUNS`, `CONNECTIONS`, `RETAINED_MESSAGES`, `SUBSCRIBE`, `LOADGEN`, `RESULTS_DIR`. Raw output is written to `/tmp/mqtt_compare_results/raw.txt`.
 
+The `serengeti-benchmark-serengeti-wasm` service (port 5125) runs Serengeti's `wasm32-wasip2` build under Wasmtime. Compose builds it from this checkout with [`Dockerfile.wasm`](./Dockerfile.wasm), so it goes through the same Docker networking as the other brokers. Its memory columns are the `wasmtime` process RSS, which includes the runtime and the module's linear memory. Linear memory only grows, so the retained delta is 0 when an earlier test has already grown the heap enough.
+
 ### 4. `benchmark_all_brokers.sh`
 
 Runs load tests on all brokers in `compose.yaml` and generates a comparison table.

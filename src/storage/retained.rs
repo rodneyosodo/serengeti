@@ -1,16 +1,57 @@
 use crate::error::MqttError;
-use crate::protocol::types::Message;
+use crate::protocol::properties::PublishProperties;
+use crate::protocol::types::{Message, QoS};
 use crate::storage::RetainedStorage;
 use async_trait::async_trait;
+use bytes::Bytes;
 use papaya::HashMap as LockFreeHashMap;
 use std::sync::Arc;
 
+/// A retained message without its topic (the map key holds it).
+///
+/// Kept small on purpose: a full `Message` carries ~144 B of MQTT 5.0
+/// properties inline, which nearly every retained message leaves empty,
+/// so they are boxed only when present.
+struct RetainedEntry {
+    payload: Bytes,
+    properties: Option<Box<PublishProperties>>,
+    published_at_ms: u64,
+    qos: QoS,
+    retain: bool,
+}
+
+impl RetainedEntry {
+    fn new(message: &Message) -> Self {
+        let properties = (message.properties != PublishProperties::default())
+            .then(|| Box::new(message.properties.clone()));
+        Self {
+            // The decoded payload is a view into the connection's read
+            // buffer; retaining that view would pin the whole buffer for as
+            // long as the message is retained. Copy it into an exact-size
+            // allocation instead.
+            payload: Bytes::copy_from_slice(&message.payload),
+            properties,
+            published_at_ms: message.published_at_ms,
+            qos: message.qos,
+            retain: message.retain,
+        }
+    }
+
+    fn to_message(&self, topic: &Arc<str>) -> Arc<Message> {
+        Arc::new(Message {
+            topic: Arc::clone(topic),
+            payload: self.payload.clone(),
+            qos: self.qos,
+            retain: self.retain,
+            properties: self.properties.as_deref().cloned().unwrap_or_default(),
+            published_at_ms: self.published_at_ms,
+        })
+    }
+}
+
 pub struct RetainedMemoryStorage {
-    // Lock-free concurrent hashmap for blazing fast reads (100x faster than
-    // RwLock). Values are stored inline instead of behind `Arc<Message>`;
-    // topics and payloads are already reference counted, so this avoids one
-    // allocation per retained message while keeps/clones stay cheap.
-    storage: Arc<LockFreeHashMap<Arc<str>, Message>>,
+    // Lock-free concurrent hashmap for fast concurrent reads.
+    storage: Arc<LockFreeHashMap<Arc<str>, RetainedEntry>>,
 }
 
 impl RetainedMemoryStorage {
@@ -67,13 +108,15 @@ impl RetainedStorage for RetainedMemoryStorage {
         message: Arc<Message>,
     ) -> Result<(), MqttError> {
         let guard = self.storage.pin();
-        guard.insert(topic, (*message).clone());
+        guard.insert(topic, RetainedEntry::new(&message));
         Ok(())
     }
 
     async fn get_retained(&self, topic: &str) -> Result<Option<Arc<Message>>, MqttError> {
         let guard = self.storage.pin();
-        Ok(guard.get(topic).map(|message| Arc::new(message.clone())))
+        Ok(guard
+            .get_key_value(topic)
+            .map(|(topic, entry)| entry.to_message(topic)))
     }
 
     async fn delete_retained(&self, topic: &str) -> Result<(), MqttError> {
@@ -91,8 +134,8 @@ impl RetainedStorage for RetainedMemoryStorage {
         // Fast path: a filter without wildcards is an exact topic lookup,
         // not a scan over every retained message.
         if !crate::utils::has_wildcards(pattern) {
-            return Ok(match guard.get(pattern) {
-                Some(msg) => vec![(Arc::from(pattern), Arc::new(msg.clone()))],
+            return Ok(match guard.get_key_value(pattern) {
+                Some((topic, entry)) => vec![(Arc::clone(topic), entry.to_message(topic))],
                 None => Vec::new(),
             });
         }
@@ -101,7 +144,7 @@ impl RetainedStorage for RetainedMemoryStorage {
         let matching: Vec<(Arc<str>, Arc<Message>)> = guard
             .iter()
             .filter(|(topic, _)| Self::topic_matches_fast(topic, pattern))
-            .map(|(topic, msg)| (Arc::clone(topic), Arc::new(msg.clone())))
+            .map(|(topic, entry)| (Arc::clone(topic), entry.to_message(topic)))
             .collect();
 
         Ok(matching)
@@ -140,6 +183,40 @@ mod tests {
 
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap().payload, Bytes::from("test payload"));
+    }
+
+    #[tokio::test]
+    async fn retained_round_trip_keeps_properties_and_metadata() {
+        let storage = RetainedMemoryStorage::new();
+        let properties = PublishProperties {
+            content_type: Some("text/plain".into()),
+            message_expiry_interval: Some(60),
+            ..Default::default()
+        };
+        let message = Arc::new(Message {
+            topic: Arc::from("a/b"),
+            payload: Bytes::from_static(b"hello"),
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            properties: properties.clone(),
+            published_at_ms: 1234,
+        });
+        storage
+            .store_retained(Arc::from("a/b"), message)
+            .await
+            .unwrap();
+
+        let got = storage.get_retained("a/b").await.unwrap().unwrap();
+        assert_eq!(got.topic.as_ref(), "a/b");
+        assert_eq!(got.payload, Bytes::from_static(b"hello"));
+        assert_eq!(got.qos, QoS::AtLeastOnce);
+        assert!(got.retain);
+        assert_eq!(got.properties, properties);
+        assert_eq!(got.published_at_ms, 1234);
+
+        let matched = storage.get_matching("a/+").await.unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].1.properties, properties);
     }
 
     #[tokio::test]

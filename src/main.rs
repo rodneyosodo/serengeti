@@ -12,6 +12,22 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+/// Worker threads for the native runtime. An explicit setting wins;
+/// otherwise use half the CPUs this process may run on (at least one).
+/// `available_parallelism` honours CPU affinity and cgroup CPU quotas, so
+/// a container limited to 1 CPU gets 1 worker. One worker per CPU (Tokio's
+/// default) measured 2-4x more CPU per delivered message from idle workers
+/// waking, searching and parking, without being faster under fan-out.
+#[cfg(not(target_family = "wasm"))]
+fn worker_threads(configured: usize) -> usize {
+    if configured > 0 {
+        return configured;
+    }
+    std::thread::available_parallelism()
+        .map(|cpus| (cpus.get() / 2).max(1))
+        .unwrap_or(1)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
 
@@ -26,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             let mut builder = tokio::runtime::Builder::new_multi_thread();
             builder.enable_all();
+            builder.worker_threads(worker_threads(config.worker_threads));
             builder
         }
         #[cfg(target_family = "wasm")]

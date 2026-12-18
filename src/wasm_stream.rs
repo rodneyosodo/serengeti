@@ -7,108 +7,306 @@
 //! under Wasmtime, preview 1 sockets under older runtimes), but its
 //! reads/writes are blocking. This adapter wraps a non-blocking std
 //! stream as a Tokio `AsyncRead`/`AsyncWrite`: a `WouldBlock`
-//! registers the task waker with a wake deadline and returns
-//! `Poll::Pending`; the [`spawn_ticker`] task wakes due wakers every
-//! millisecond so the current-thread runtime re-polls the sockets.
+//! registers the task waker and the socket's fd with the reactor and
+//! returns `Poll::Pending`.
 //!
-//! CPU: readiness has no host notification under WASI std sockets, so
-//! this is a busy-poll reactor — but a *backing-off* one. Each stream
-//! doubles its poll interval on consecutive `WouldBlock`s (2 ms →
-//! 100 ms cap) and resets to 2 ms on any successful read/write.
-//! Active streams therefore keep the old ~2 ms readiness latency,
-//! while idle subscribed clients (the common case: sessions parked
-//! in a pending read) drop from 500 wake-ups/s each to 10/s, which
-//! is most of the idle-CPU gap to the native `poll(2)` path. The
-//! trade-off is up to ~100 ms extra latency for the first packet
-//! after a fully idle period on that connection; MQTT keep-alive
-//! timescales are seconds, so this is not observable in practice.
+//! Readiness comes from one reactor task ([`spawn_ticker`]) that waits
+//! in `poll()` (wasi-libc maps it onto `wasi:io/poll`) on every fd that
+//! a task is blocked on: session streams, the listener (see
+//! [`readable`]) and parked connections (see [`readable_any`]).
+//!
+//! The runtime is single-threaded, so blocking in `poll` stalls every
+//! other task and timer. The reactor therefore blocks only when no
+//! socket made progress since its previous turn (nothing else is doing
+//! I/O, so tasks are waiting on sockets or timers), and then for at most
+//! [`MAX_BLOCK`]; that bounds timer lateness, and broker timers are
+//! keep-alive/park/will scale (hundreds of ms to seconds). While sockets
+//! are making progress it takes a zero-timeout readiness snapshot and
+//! yields, so a busy broker is never stalled. A ready socket wakes its
+//! task immediately instead of after a backed-off poll interval, and an
+//! idle broker makes ~1/[`MAX_BLOCK`] host calls per second instead of
+//! one `read` per socket per backoff interval.
 
 use crate::broker::SessionStream;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::TcpStream as StdTcpStream;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 
-/// Poll interval right after progress on a stream.
-const BACKOFF_BASE: Duration = Duration::from_millis(2);
-/// Poll interval cap for a stream that keeps seeing `WouldBlock`.
-const BACKOFF_MAX: Duration = Duration::from_millis(100);
+/// Longest the reactor blocks in `poll` while the broker is idle.
+const MAX_BLOCK: Duration = Duration::from_millis(200);
 
-static WAKERS: OnceLock<Mutex<Vec<(Instant, Waker)>>> = OnceLock::new();
-
-fn registry() -> &'static Mutex<Vec<(Instant, Waker)>> {
-    WAKERS.get_or_init(|| Mutex::new(Vec::new()))
+/// One waiting future's interest: any of `fds` becoming ready wakes it.
+struct Registration {
+    fds: Vec<i32>,
+    events: i16,
+    waker: Waker,
+    /// Record which fds fired for this token (see [`readable_any`]).
+    report: bool,
 }
 
-/// Register `waker` to be woken at `deadline`.
-fn register(waker: &Waker, deadline: Instant) {
-    if let Ok(mut wakers) = registry().lock() {
-        wakers.push((deadline, waker.clone()));
+type Waiting = std::collections::HashMap<u64, Registration>;
+
+struct Reactor {
+    /// Registrations keyed by owner token: one per waiting future, so a
+    /// dropped future (e.g. the losing branch of a `select!`) removes
+    /// exactly its entry, and replacing or removing one is O(1).
+    waiting: Mutex<Waiting>,
+    /// Signalled when the first registration arrives, so an idle reactor
+    /// with nothing to poll sleeps on this instead of spinning.
+    registered: Notify,
+    /// Successful socket reads/writes. Unchanged across a reactor turn
+    /// means no task is making I/O progress, so blocking is safe.
+    progress: AtomicU64,
+    next_token: AtomicU64,
+    /// Ready fds per reporting token, taken by the woken [`Readable`].
+    fired: Mutex<std::collections::HashMap<u64, Vec<i32>>>,
+}
+
+fn reactor() -> &'static Reactor {
+    static REACTOR: OnceLock<Reactor> = OnceLock::new();
+    REACTOR.get_or_init(|| Reactor {
+        waiting: Mutex::new(Waiting::new()),
+        registered: Notify::new(),
+        progress: AtomicU64::new(0),
+        next_token: AtomicU64::new(1),
+        fired: Mutex::new(std::collections::HashMap::new()),
+    })
+}
+
+fn lock_waiting() -> std::sync::MutexGuard<'static, Waiting> {
+    match reactor().waiting.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
-/// Wake every registered task whose deadline has passed. Returns
-/// the next pending deadline, if any.
-fn wake_due() -> Option<Instant> {
-    let now = Instant::now();
-    let mut next: Option<Instant> = None;
-    if let Ok(mut wakers) = registry().lock() {
-        let mut i = 0;
-        while i < wakers.len() {
-            if wakers[i].0 <= now {
-                let (_, waker) = wakers.swap_remove(i);
-                waker.wake();
-            } else {
-                next = Some(match next {
-                    Some(n) => n.min(wakers[i].0),
-                    None => wakers[i].0,
-                });
-                i += 1;
+fn lock_fired() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, Vec<i32>>> {
+    match reactor().fired.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn new_token() -> u64 {
+    reactor().next_token.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Register interest in `events` on each fd under `token`, replacing any
+/// earlier registration with the same token.
+fn register(token: u64, fds: &[i32], events: i16, waker: &Waker, report: bool) {
+    let mut waiting = lock_waiting();
+    let was_empty = waiting.is_empty();
+    match waiting.get_mut(&token) {
+        // Re-registration (a task polled again): reuse the fd buffer.
+        Some(entry) => {
+            entry.fds.clear();
+            entry.fds.extend_from_slice(fds);
+            entry.events = events;
+            if !entry.waker.will_wake(waker) {
+                entry.waker = waker.clone();
             }
+            entry.report = report;
+        }
+        None => {
+            waiting.insert(
+                token,
+                Registration {
+                    fds: fds.to_vec(),
+                    events,
+                    waker: waker.clone(),
+                    report,
+                },
+            );
         }
     }
-    next
+    drop(waiting);
+    if was_empty {
+        reactor().registered.notify_one();
+    }
 }
 
-/// Start the polling ticker that drives [`WasiTcpStream`] readiness.
-/// Must be called from within the Tokio runtime (once, at startup).
-/// The ticker sleeps until the next wake deadline (capped at 20 ms
-/// so newly registered short deadlines are noticed promptly):
-/// with every stream backed off, the ticker itself wakes ~50×/s
-/// instead of 1000×/s, which matters because each guest sleep/wake
-/// cycle is a host transition under Wasmtime.
-///
-/// Idempotent: only the first call spawns a ticker, so both the CLI
-/// and embedders calling `Broker::run` directly (possibly several
-/// brokers in one runtime) share exactly one servicing task.
-pub fn spawn_ticker() {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+fn is_registered(token: u64) -> bool {
+    lock_waiting().contains_key(&token)
+}
+
+fn deregister(token: u64) {
+    lock_waiting().remove(&token);
+    lock_fired().remove(&token);
+}
+
+/// Record socket progress made outside [`WasiTcpStream`] (accepts,
+/// parked-connection reads, handshake replies), so the reactor does not
+/// block in `poll` while that work's follow-up tasks are runnable.
+pub(crate) fn note_progress() {
+    reactor().progress.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One reactor turn: `poll` the registered fds for up to `timeout_ms` and
+/// wake (and remove) every registration with a ready fd.
+fn poll_once(timeout_ms: i32) {
+    let mut fds: Vec<libc::pollfd> = Vec::new();
+    let mut tokens: Vec<u64> = Vec::new();
+    for (&token, entry) in lock_waiting().iter() {
+        for &fd in &entry.fds {
+            fds.push(libc::pollfd {
+                fd,
+                events: entry.events,
+                revents: 0,
+            });
+            tokens.push(token);
+        }
+    }
+    let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+    let mut waiting = lock_waiting();
+    if result < 0 {
+        // No readiness information (e.g. an fd closed under us): wake
+        // everyone so each task retries its own operation and re-registers.
+        for (_, entry) in waiting.drain() {
+            entry.waker.wake();
+        }
         return;
     }
-    tokio::spawn(async move {
-        loop {
-            let next = wake_due();
-            let now = Instant::now();
-            let sleep = match next {
-                Some(deadline) => deadline
-                    .saturating_duration_since(now)
-                    .clamp(Duration::from_millis(1), Duration::from_millis(20)),
-                None => Duration::from_millis(20),
-            };
-            tokio::time::sleep(sleep).await;
+    if result == 0 {
+        return;
+    }
+    // A waiter is done once any of its fds is ready: remove its entry
+    // and wake it once. A token re-registered while `poll` ran may now
+    // watch other fds; waking it is then a harmless spurious wake (every
+    // caller re-checks its sockets non-blockingly).
+    let mut fired = lock_fired();
+    let mut woken: Vec<Registration> = Vec::new();
+    for (pollfd, &token) in fds.iter().zip(&tokens) {
+        if pollfd.revents == 0 {
+            continue;
         }
-    });
+        let report = match waiting.remove(&token) {
+            Some(entry) => {
+                let report = entry.report;
+                woken.push(entry);
+                report
+            }
+            // Already woken by an earlier fd this turn: only record.
+            None => fired.contains_key(&token),
+        };
+        if report {
+            fired.entry(token).or_default().push(pollfd.fd);
+        }
+    }
+    drop(fired);
+    drop(waiting);
+    for entry in woken {
+        entry.waker.wake();
+    }
+}
+
+/// Start the reactor task that drives [`WasiTcpStream`], [`readable`] and
+/// [`readable_any`]. Must be called from within the Tokio runtime.
+///
+/// Idempotent while a reactor task is alive: the CLI and embedders that
+/// call `Broker::run` directly (possibly several brokers in one runtime)
+/// share one servicing task. If that task has ended because its runtime
+/// was dropped, the next call starts a new one in the current runtime.
+pub fn spawn_ticker() {
+    static TICKER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+    let mut ticker = TICKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ticker.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        return;
+    }
+    *ticker = Some(tokio::spawn(async move {
+        let mut seen_progress = reactor().progress.load(Ordering::Relaxed);
+        loop {
+            if lock_waiting().is_empty() {
+                reactor().registered.notified().await;
+                continue;
+            }
+            let progress = reactor().progress.load(Ordering::Relaxed);
+            let timeout_ms = if progress == seen_progress {
+                MAX_BLOCK.as_millis() as i32
+            } else {
+                0
+            };
+            seen_progress = progress;
+            poll_once(timeout_ms);
+            // Let woken tasks (and timers) run before the next turn.
+            tokio::task::yield_now().await;
+        }
+    }));
+}
+
+/// Future that resolves once any of `fds` is readable (or reports an
+/// error/hang-up), or after a spurious reactor wake. It yields the fds the
+/// reactor saw ready when created by [`readable_any`] (empty after a
+/// spurious wake or a failed `poll`); callers re-check their sockets
+/// non-blockingly afterwards.
+pub struct Readable {
+    token: u64,
+    fds: Vec<i32>,
+    registered: bool,
+    report: bool,
+}
+
+impl Future for Readable {
+    type Output = Vec<i32>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<i32>> {
+        if self.registered {
+            // Woken by the reactor (it removed our entries) or polled
+            // again by a `select!`: either way, let the caller re-check.
+            if !is_registered(self.token) {
+                self.registered = false;
+                return Poll::Ready(lock_fired().remove(&self.token).unwrap_or_default());
+            }
+        }
+        register(self.token, &self.fds, libc::POLLIN, cx.waker(), self.report);
+        self.registered = true;
+        Poll::Pending
+    }
+}
+
+impl Drop for Readable {
+    fn drop(&mut self) {
+        if self.registered || self.report {
+            deregister(self.token);
+        }
+    }
+}
+
+/// Wait until `fd` is readable (for a listener: a connection is pending).
+pub fn readable(fd: i32) -> Readable {
+    Readable {
+        token: new_token(),
+        fds: vec![fd],
+        registered: false,
+        report: false,
+    }
+}
+
+/// Wait until any of `fds` is readable.
+pub fn readable_any(fds: Vec<i32>) -> Readable {
+    Readable {
+        token: new_token(),
+        fds,
+        registered: false,
+        report: true,
+    }
 }
 
 /// A non-blocking `std::net::TcpStream` exposed as Tokio async IO,
-/// with per-stream adaptive poll backoff (see module docs).
+/// driven by the reactor (see module docs).
 pub struct WasiTcpStream {
     inner: StdTcpStream,
-    backoff: Duration,
+    /// Reactor registration token for this stream's pending read/write.
+    token: u64,
 }
 
 impl WasiTcpStream {
@@ -120,22 +318,28 @@ impl WasiTcpStream {
         stream.set_nonblocking(true)?;
         Ok(Self {
             inner: stream,
-            backoff: BACKOFF_BASE,
+            token: new_token(),
         })
     }
 
     pub fn into_inner(self) -> StdTcpStream {
-        self.inner
+        deregister(self.token);
+        // `Drop` would deregister again; skip it and move the stream out.
+        let this = std::mem::ManuallyDrop::new(self);
+        unsafe { std::ptr::read(&this.inner) }
     }
 
-    /// Current poll interval expires; grow it for the next attempt.
-    fn register_pending(&mut self, waker: &Waker) {
-        register(waker, Instant::now() + self.backoff);
-        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+    /// Reads and writes on one stream are driven by one task (sessions
+    /// own their stream), so one token covers both directions: the
+    /// latest pending operation's interest replaces the previous one.
+    fn register_pending(&self, events: i16, waker: &Waker) {
+        register(self.token, &[self.inner.as_raw_fd()], events, waker, false);
     }
+}
 
-    fn note_progress(&mut self) {
-        self.backoff = BACKOFF_BASE;
+impl Drop for WasiTcpStream {
+    fn drop(&mut self) {
+        deregister(self.token);
     }
 }
 
@@ -145,7 +349,7 @@ impl SessionStream for WasiTcpStream {
     }
 
     fn into_std(self) -> StdTcpStream {
-        self.inner
+        self.into_inner()
     }
 }
 
@@ -157,14 +361,12 @@ impl AsyncRead for WasiTcpStream {
     ) -> Poll<io::Result<()>> {
         match self.inner.read(buf.initialize_unfilled()) {
             Ok(n) => {
-                if n > 0 {
-                    self.note_progress();
-                }
+                note_progress();
                 buf.advance(n);
                 Poll::Ready(Ok(()))
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.register_pending(cx.waker());
+                self.register_pending(libc::POLLIN, cx.waker());
                 Poll::Pending
             }
             Err(e) => Poll::Ready(Err(e)),
@@ -180,13 +382,11 @@ impl AsyncWrite for WasiTcpStream {
     ) -> Poll<io::Result<usize>> {
         match self.inner.write(buf) {
             Ok(n) => {
-                if n > 0 {
-                    self.note_progress();
-                }
+                note_progress();
                 Poll::Ready(Ok(n))
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.register_pending(cx.waker());
+                self.register_pending(libc::POLLOUT, cx.waker());
                 Poll::Pending
             }
             Err(e) => Poll::Ready(Err(e)),

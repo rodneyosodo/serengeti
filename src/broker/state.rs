@@ -130,6 +130,10 @@ pub struct BrokerState {
     // took over the same client ID.
     client_generations: Arc<Mutex<StdHashMap<ClientId, u64>>>,
     next_client_generation: Arc<AtomicU64>,
+    // Bumped whenever an existing owner generation is replaced or
+    // released, i.e. whenever some parked entry may have become stale.
+    // The parking lot revalidates silent entries only after this moves.
+    ownership_epoch: Arc<AtomicU64>,
 
     // Per-filter subscription options keyed by (client, raw filter);
     // raw filters keep their `$share/<group>/` prefix so overlapping
@@ -165,6 +169,7 @@ impl BrokerState {
             subscription_counts: Arc::new(HashMap::new()),
             client_generations: Arc::new(Mutex::new(StdHashMap::new())),
             next_client_generation: Arc::new(AtomicU64::new(1)),
+            ownership_epoch: Arc::new(AtomicU64::new(0)),
             subscription_options: Arc::new(RwLock::new(StdHashMap::new())),
             shared_group_counters: Arc::new(Mutex::new(StdHashMap::new())),
             client_connections: Arc::new(Mutex::new(StdHashMap::new())),
@@ -225,8 +230,16 @@ impl BrokerState {
         let _subscriptions = rw_read(&self.subscriptions);
         let generation = self.next_client_generation.fetch_add(1, Ordering::SeqCst);
         let mut generations = self.lock_generations();
-        generations.insert(client_id.clone(), generation);
+        if generations.insert(client_id.clone(), generation).is_some() {
+            self.ownership_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         generation
+    }
+
+    /// Counter that changes whenever an owner generation is superseded or
+    /// released. A parked entry can only become stale after it moves.
+    pub fn ownership_epoch(&self) -> u64 {
+        self.ownership_epoch.load(Ordering::SeqCst)
     }
 
     /// Release the generation entry for `client_id`, but only if it still
@@ -237,6 +250,7 @@ impl BrokerState {
         let mut generations = self.lock_generations();
         if generations.get(client_id).copied() == Some(generation) {
             generations.remove(client_id);
+            self.ownership_epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -626,18 +640,20 @@ impl BrokerState {
         let stored = rw_read(&self.subscription_options);
         let clients = self.clients.pin();
 
-        let mut targets: Vec<DeliveryTarget> = Vec::new();
+        // Usually one target per candidate: size once instead of growing
+        // (3 reallocations per publish at 10 subscribers).
+        let mut targets: Vec<DeliveryTarget> = Vec::with_capacity(candidate_ids.len());
         // Keyed by (ShareName, inner filter): distinct shared
         // subscriptions that happen to share a group name still
         // select (and deliver) independently (4.8.2).
         let mut shared_groups: StdHashMap<(String, String), Vec<DeliveryTarget>> =
             StdHashMap::new();
 
-        let mut sorted_candidates = candidate_ids;
-        sorted_candidates.sort_unstable();
-        sorted_candidates.dedup();
-
-        for client_id in sorted_candidates {
+        // `find_matching` already returns each client once. Candidate
+        // order does not matter: each non-shared target is delivered
+        // independently, and shared-group members are sorted by client
+        // ID below before the round-robin pick.
+        for client_id in candidate_ids {
             let per_client = stored.get(client_id.as_ref());
             let is_self = publisher_id == Some(client_id.as_ref());
 

@@ -876,13 +876,13 @@ impl<S: SessionStream> Session<S> {
                     if matches!(e, MqttError::UnsupportedProtocolVersion(_)) {
                         // Answer with a v5-format CONNACK 0x84
                         // (Unsupported Protocol Version), then close.
-                        let packet = Packet::connack(
+                        let mut buf = BytesMut::with_capacity(8);
+                        Packet::connack(
                             false,
                             reason_code::UNSUPPORTED_PROTOCOL_VERSION,
                             ProtocolVersion::Mqtt5,
-                        );
-                        let mut buf = BytesMut::with_capacity(8);
-                        packet.encode(&mut buf);
+                        )
+                        .encode(&mut buf);
                         if let Some(stream) = self.stream.as_mut() {
                             let _ = stream.write_all(&buf).await;
                         }
@@ -984,13 +984,17 @@ impl<S: SessionStream> Session<S> {
         if !self.protocol_version.is_some_and(|v| v.is_v5()) {
             return;
         }
-        let packet = Packet::Disconnect {
-            reason_code,
-            properties: DisconnectProperties::default(),
-            protocol_version: ProtocolVersion::Mqtt5,
-        };
-        self.write_buf.clear();
-        packet.encode(&mut self.write_buf);
+        // Encode in a scope that ends before the await, so the Packet is
+        // not kept in this future (and every caller's) across the write.
+        {
+            let packet = Packet::Disconnect {
+                reason_code,
+                properties: DisconnectProperties::default(),
+                protocol_version: ProtocolVersion::Mqtt5,
+            };
+            self.write_buf.clear();
+            packet.encode(&mut self.write_buf);
+        }
         if let Some(stream) = self.stream.as_mut() {
             let _ = stream.write_all(&self.write_buf).await;
         }
@@ -2015,9 +2019,23 @@ impl<S: SessionStream> Session<S> {
         .await
     }
 
-    async fn send_packet(&mut self, packet: Packet) -> Result<(), MqttError> {
+    /// Encode `packet` now and return the write. Deliberately not an
+    /// `async fn`: the 392-byte `Packet` is consumed before the returned
+    /// future exists, so it is not stored across the await in every
+    /// caller's state machine (the session task's size is its largest
+    /// state, paid per connection).
+    fn send_packet(
+        &mut self,
+        packet: Packet,
+    ) -> impl std::future::Future<Output = Result<(), MqttError>> + '_ {
         self.write_buf.clear();
         packet.encode(&mut self.write_buf);
+        drop(packet);
+        self.write_encoded()
+    }
+
+    /// Write `write_buf` (already encoded) to the socket.
+    async fn write_encoded(&mut self) -> Result<(), MqttError> {
         self.stream
             .as_mut()
             .expect("active session has a stream")
