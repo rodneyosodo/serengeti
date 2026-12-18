@@ -87,10 +87,10 @@ VerneMQ and HiveMQ dropped messages during the four-publisher run, so their four
 What the numbers show:
 
 - Serengeti delivers the most messages per second in both fan-out runs: about 1.5× Rumqttd with one publisher and 2.8× with four, and 4–7× Mosquitto.
-- It holds 1,000 idle clients in less than 3 MiB, at 0.70 KiB each; the next lowest is Mosquitto at 5.65 KiB.
+- It holds 1,000 idle clients in less than 3 MiB, at 0.70 KiB each; among the other brokers with an idle measurement (all but Rumqttd and VerneMQ, ²), the lowest is Mosquitto at 5.65 KiB.
 - It accepts the most connections per second, ahead of FluxMQ and Mosquitto.
-- Retained messages cost about 240 bytes each, less than every broker except HiveMQ, whose JVM figure is not comparable (³).
-- The Wasm build, sandboxed under Wasmtime, still out-delivers every non-Serengeti broker, at the cost of Wasmtime's ~25 MiB runtime footprint.
+- Retained messages cost about 240 bytes each, less than every other broker except HiveMQ, whose JVM figure is not comparable (³). The Wasm row's lower figure is a linear-memory effect (¹).
+- The Wasm build, sandboxed under Wasmtime, still out-delivers every non-Serengeti broker, at the cost of a ~25 MiB total idle process RSS (Wasmtime, the guest broker and 1,000 connected clients).
 
 Run the comparison yourself against any set of running brokers:
 

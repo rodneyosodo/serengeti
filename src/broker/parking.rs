@@ -243,6 +243,10 @@ const PARK_POLL_TIMEOUT_MS: u64 = 100;
 /// parked entries. Waking every 100 ms instead re-polled every parked
 /// socket ten times a second for nothing.
 const PARK_IDLE_WAIT_MS: u64 = 1_000;
+
+/// Above this many ready entries, `probe_indices` rebuilds the parked
+/// deque in one pass instead of removing entries one by one.
+const PROBE_REMOVE_LIMIT: usize = 16;
 /// Non-Unix fallback: probe every parked entry once per interval.
 #[cfg(not(any(unix, target_family = "wasm")))]
 const PARK_SWEEP_MS: u64 = 20;
@@ -352,6 +356,12 @@ async fn wait_parked(
         // CPU per connection under churn.
         let ready_now = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
         if ready_now > 0 || timeout_ms == 0 {
+            // No await happened on this path. Spend cooperative budget so a
+            // sustained backlog or readiness stream yields to sessions
+            // sharing this worker (e.g. answering PINGREQ) once the budget
+            // runs out, without paying a reschedule on every wait (an
+            // unconditional `yield_now` cost ~12% of connection rate).
+            tokio::task::consume_budget().await;
             let revents = fds.iter().skip(1).map(|fd| fd.revents);
             return Some(ParkWait {
                 ready: ready_indices(revents),
@@ -424,6 +434,7 @@ async fn wait_parked(
             // Reactor named the ready fds.
             Some(fired) if !fired.is_empty() => {
                 crate::wasm_stream::note_progress();
+                let fired: std::collections::HashSet<i32> = fired.into_iter().collect();
                 fds.iter()
                     .enumerate()
                     .filter(|(_, fd)| fired.contains(fd))
@@ -648,14 +659,42 @@ async fn parking_loop(config: ParkingConfig) {
         }
         indices.sort_unstable();
         indices.dedup();
-        // Descending indices keep earlier removals from shifting the
-        // positions of entries still to probe.
+        probe_indices(&mut parked, indices, &config);
+    }
+}
+
+/// Probe the parked entries at `indices` (sorted, deduplicated). Entries
+/// that stay parked move to the back, so the revalidation batch rotates.
+fn probe_indices(parked: &mut VecDeque<Parked>, indices: Vec<usize>, config: &ParkingConfig) {
+    // A few ready entries: remove them one by one. Descending order keeps
+    // earlier removals from shifting entries still to probe.
+    if indices.len() <= PROBE_REMOVE_LIMIT {
         for index in indices.into_iter().rev() {
             if let Some(entry) = parked.remove(index) {
-                dispatch_probe(probe_parked(entry, &config), &config, &mut parked);
+                dispatch_probe(probe_parked(entry, config), config, parked);
             }
         }
+        return;
     }
+    // Many ready entries: each `remove` shifts up to half the deque, so
+    // removing them one by one is O(ready x parked). Rebuild the deque in
+    // one pass instead.
+    let mut due = vec![false; parked.len()];
+    for index in indices {
+        if let Some(slot) = due.get_mut(index) {
+            *slot = true;
+        }
+    }
+    let entries = std::mem::take(parked);
+    let mut probed = VecDeque::new();
+    for (entry, due) in entries.into_iter().zip(due) {
+        if due {
+            dispatch_probe(probe_parked(entry, config), config, &mut probed);
+        } else {
+            parked.push_back(entry);
+        }
+    }
+    parked.append(&mut probed);
 }
 
 fn read_available(

@@ -43,19 +43,22 @@ use tokio::sync::Notify;
 /// Longest the reactor blocks in `poll` while the broker is idle.
 const MAX_BLOCK: Duration = Duration::from_millis(200);
 
+/// One waiting future's interest: any of `fds` becoming ready wakes it.
 struct Registration {
-    /// Owner token: one per waiting future, so a dropped future (e.g. the
-    /// losing branch of a `select!`) can remove exactly its entries.
-    token: u64,
-    fd: i32,
+    fds: Vec<i32>,
     events: i16,
     waker: Waker,
     /// Record which fds fired for this token (see [`readable_any`]).
     report: bool,
 }
 
+type Waiting = std::collections::HashMap<u64, Registration>;
+
 struct Reactor {
-    waiting: Mutex<Vec<Registration>>,
+    /// Registrations keyed by owner token: one per waiting future, so a
+    /// dropped future (e.g. the losing branch of a `select!`) removes
+    /// exactly its entry, and replacing or removing one is O(1).
+    waiting: Mutex<Waiting>,
     /// Signalled when the first registration arrives, so an idle reactor
     /// with nothing to poll sleeps on this instead of spinning.
     registered: Notify,
@@ -70,7 +73,7 @@ struct Reactor {
 fn reactor() -> &'static Reactor {
     static REACTOR: OnceLock<Reactor> = OnceLock::new();
     REACTOR.get_or_init(|| Reactor {
-        waiting: Mutex::new(Vec::new()),
+        waiting: Mutex::new(Waiting::new()),
         registered: Notify::new(),
         progress: AtomicU64::new(0),
         next_token: AtomicU64::new(1),
@@ -78,7 +81,7 @@ fn reactor() -> &'static Reactor {
     })
 }
 
-fn lock_waiting() -> std::sync::MutexGuard<'static, Vec<Registration>> {
+fn lock_waiting() -> std::sync::MutexGuard<'static, Waiting> {
     match reactor().waiting.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -101,22 +104,41 @@ fn new_token() -> u64 {
 fn register(token: u64, fds: &[i32], events: i16, waker: &Waker, report: bool) {
     let mut waiting = lock_waiting();
     let was_empty = waiting.is_empty();
-    waiting.retain(|entry| entry.token != token);
-    waiting.extend(fds.iter().map(|&fd| Registration {
-        token,
-        fd,
-        events,
-        waker: waker.clone(),
-        report,
-    }));
+    match waiting.get_mut(&token) {
+        // Re-registration (a task polled again): reuse the fd buffer.
+        Some(entry) => {
+            entry.fds.clear();
+            entry.fds.extend_from_slice(fds);
+            entry.events = events;
+            if !entry.waker.will_wake(waker) {
+                entry.waker = waker.clone();
+            }
+            entry.report = report;
+        }
+        None => {
+            waiting.insert(
+                token,
+                Registration {
+                    fds: fds.to_vec(),
+                    events,
+                    waker: waker.clone(),
+                    report,
+                },
+            );
+        }
+    }
     drop(waiting);
     if was_empty {
         reactor().registered.notify_one();
     }
 }
 
+fn is_registered(token: u64) -> bool {
+    lock_waiting().contains_key(&token)
+}
+
 fn deregister(token: u64) {
-    lock_waiting().retain(|entry| entry.token != token);
+    lock_waiting().remove(&token);
     lock_fired().remove(&token);
 }
 
@@ -128,22 +150,26 @@ pub(crate) fn note_progress() {
 }
 
 /// One reactor turn: `poll` the registered fds for up to `timeout_ms` and
-/// wake (and remove) every registration whose fd reported readiness.
+/// wake (and remove) every registration with a ready fd.
 fn poll_once(timeout_ms: i32) {
-    let mut fds: Vec<libc::pollfd> = lock_waiting()
-        .iter()
-        .map(|entry| libc::pollfd {
-            fd: entry.fd,
-            events: entry.events,
-            revents: 0,
-        })
-        .collect();
+    let mut fds: Vec<libc::pollfd> = Vec::new();
+    let mut tokens: Vec<u64> = Vec::new();
+    for (&token, entry) in lock_waiting().iter() {
+        for &fd in &entry.fds {
+            fds.push(libc::pollfd {
+                fd,
+                events: entry.events,
+                revents: 0,
+            });
+            tokens.push(token);
+        }
+    }
     let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
     let mut waiting = lock_waiting();
     if result < 0 {
         // No readiness information (e.g. an fd closed under us): wake
         // everyone so each task retries its own operation and re-registers.
-        for entry in waiting.drain(..) {
+        for (_, entry) in waiting.drain() {
             entry.waker.wake();
         }
         return;
@@ -151,48 +177,52 @@ fn poll_once(timeout_ms: i32) {
     if result == 0 {
         return;
     }
-    // Entries registered while `poll` ran were not in `fds`; they keep
-    // waiting. Match by (fd, events) rather than position for that reason.
-    let ready: std::collections::HashSet<(i32, i16)> = fds
-        .iter()
-        .filter(|fd| fd.revents != 0)
-        .map(|fd| (fd.fd, fd.events))
-        .collect();
-    // A waiter is done once any of its fds is ready: remove all of its
-    // entries (one waiter may watch many fds) and wake it once.
-    let ready_tokens: std::collections::HashSet<u64> = waiting
-        .iter()
-        .filter(|entry| ready.contains(&(entry.fd, entry.events)))
-        .map(|entry| entry.token)
-        .collect();
-    let mut woken = std::collections::HashSet::new();
+    // A waiter is done once any of its fds is ready: remove its entry
+    // and wake it once. A token re-registered while `poll` ran may now
+    // watch other fds; waking it is then a harmless spurious wake (every
+    // caller re-checks its sockets non-blockingly).
     let mut fired = lock_fired();
-    waiting.retain(|entry| {
-        if !ready_tokens.contains(&entry.token) {
-            return true;
+    let mut woken: Vec<Registration> = Vec::new();
+    for (pollfd, &token) in fds.iter().zip(&tokens) {
+        if pollfd.revents == 0 {
+            continue;
         }
-        if entry.report && ready.contains(&(entry.fd, entry.events)) {
-            fired.entry(entry.token).or_default().push(entry.fd);
+        let report = match waiting.remove(&token) {
+            Some(entry) => {
+                let report = entry.report;
+                woken.push(entry);
+                report
+            }
+            // Already woken by an earlier fd this turn: only record.
+            None => fired.contains_key(&token),
+        };
+        if report {
+            fired.entry(token).or_default().push(pollfd.fd);
         }
-        if woken.insert(entry.token) {
-            entry.waker.wake_by_ref();
-        }
-        false
-    });
+    }
+    drop(fired);
+    drop(waiting);
+    for entry in woken {
+        entry.waker.wake();
+    }
 }
 
 /// Start the reactor task that drives [`WasiTcpStream`], [`readable`] and
 /// [`readable_any`]. Must be called from within the Tokio runtime.
 ///
-/// Idempotent: only the first call spawns a reactor, so both the CLI
-/// and embedders calling `Broker::run` directly (possibly several
-/// brokers in one runtime) share exactly one servicing task.
+/// Idempotent while a reactor task is alive: the CLI and embedders that
+/// call `Broker::run` directly (possibly several brokers in one runtime)
+/// share one servicing task. If that task has ended because its runtime
+/// was dropped, the next call starts a new one in the current runtime.
 pub fn spawn_ticker() {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
+    static TICKER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+    let mut ticker = TICKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ticker.as_ref().is_some_and(|handle| !handle.is_finished()) {
         return;
     }
-    tokio::spawn(async move {
+    *ticker = Some(tokio::spawn(async move {
         let mut seen_progress = reactor().progress.load(Ordering::Relaxed);
         loop {
             if lock_waiting().is_empty() {
@@ -210,7 +240,7 @@ pub fn spawn_ticker() {
             // Let woken tasks (and timers) run before the next turn.
             tokio::task::yield_now().await;
         }
-    });
+    }));
 }
 
 /// Future that resolves once any of `fds` is readable (or reports an
@@ -232,8 +262,7 @@ impl Future for Readable {
         if self.registered {
             // Woken by the reactor (it removed our entries) or polled
             // again by a `select!`: either way, let the caller re-check.
-            let still_waiting = lock_waiting().iter().any(|entry| entry.token == self.token);
-            if !still_waiting {
+            if !is_registered(self.token) {
                 self.registered = false;
                 return Poll::Ready(lock_fired().remove(&self.token).unwrap_or_default());
             }

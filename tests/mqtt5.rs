@@ -2060,8 +2060,14 @@ async fn takeover_closes_silent_parked_connection() {
     .await;
     assert!(closed.is_ok(), "stale parked connection was not closed");
 
-    // Unrelated silent clients stay connected.
+    // Unrelated silent clients stay connected: silence alone cannot tell a
+    // connected client from a closed one, so also require a PINGRESP.
     let mut filler = fillers.pop().unwrap();
     filler.expect_silence(200, "filler stays parked").await;
+    filler.send(&Packet::PingReq).await;
+    assert!(
+        matches!(filler.recv().await, Packet::PingResp),
+        "filler must still be connected"
+    );
     token.cancel();
 }

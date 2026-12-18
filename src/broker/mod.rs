@@ -209,7 +209,13 @@ impl Broker {
                     park_tx.push(Incoming::Raw { stream: socket });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    crate::wasm_stream::readable(listener_fd).await;
+                    // Watch cancellation here as well as in the caller's
+                    // `select!`, so the loop never depends on a listener
+                    // wake to observe shutdown.
+                    tokio::select! {
+                        _ = crate::wasm_stream::readable(listener_fd) => {}
+                        _ = shutdown_token.cancelled() => {}
+                    }
                 }
                 Err(e) => return Err(Box::new(e)),
             }
