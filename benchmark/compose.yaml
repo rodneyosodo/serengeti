@@ -28,8 +28,21 @@ services:
     networks:
       - serengeti-benchmark-base-net
 
+  # The wasm32-wasip2 build under Wasmtime, built from this checkout.
+  serengeti-benchmark-serengeti-wasm:
+    image: serengeti-wasm:local
+    build:
+      context: ..
+      dockerfile: benchmark/Dockerfile.wasm
+    container_name: serengeti-benchmark-serengeti-wasm
+    restart: on-failure
+    ports:
+      - 5125:1883
+    networks:
+      - serengeti-benchmark-base-net
+
   serengeti-benchmark-nanomq:
-    image: docker.io/emqx/nanomq:0.18.2-slim
+    image: docker.io/emqx/nanomq:0.25.7-slim
     container_name: serengeti-benchmark-nanomq
     restart: on-failure
     ports:
@@ -40,7 +53,7 @@ services:
       - serengeti-benchmark-base-net
 
   serengeti-benchmark-mosquitto:
-    image: docker.io/library/eclipse-mosquitto:2.0.22
+    image: docker.io/library/eclipse-mosquitto:2.1.4-alpine
     container_name: serengeti-benchmark-mosquitto
     restart: on-failure
     ports:
@@ -67,7 +80,7 @@ services:
       - serengeti-benchmark-base-net
 
   serengeti-benchmark-vernemq:
-    image: docker.io/vernemq/vernemq:latest
+    image: docker.io/vernemq/vernemq:2.2.1
     container_name: serengeti-benchmark-vernemq
     restart: on-failure
     ports:
