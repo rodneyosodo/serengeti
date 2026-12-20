@@ -1,0 +1,22 @@
+{
+  "name": "serengeti",
+  "version": "0.7.0",
+  "description": "Embed the Serengeti MQTT broker in Node.js processes",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "native",
+    "scripts"
+  ],
+  "scripts": {
+    "install": "node scripts/build-addon.js",
+    "build": "node scripts/build-addon.js",
+    "test": "node --test test/embed.test.js"
+  }
+}

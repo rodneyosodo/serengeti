@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Serengeti</RootNamespace>
+    <AssemblyName>Serengeti</AssemblyName>
+    <PackageId>Serengeti</PackageId>
+    <Version>0.7.0</Version>
+    <Description>Embed the Serengeti MQTT broker in .NET processes</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+  </PropertyGroup>
+</Project>
