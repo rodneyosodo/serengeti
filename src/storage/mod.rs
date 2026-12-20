@@ -1,3 +1,10 @@
+//! Retained-message storage backends.
+//!
+//! [`RetainedStorage`] is the async abstraction used by the broker to persist
+//! the latest retained message per topic. [`RetainedMemoryStorage`] is a
+//! lock-free in-memory implementation; [`RedbStorage`] persists to a Redb
+//! database on native targets.
+
 #[cfg(not(target_family = "wasm"))]
 pub mod redb;
 pub mod retained;
@@ -8,6 +15,11 @@ pub use redb::RedbStorage;
 pub use retained::RetainedMemoryStorage;
 use std::sync::Arc;
 
+/// Pluggable backend for retained messages.
+///
+/// Implementations must be safe to share across concurrent sessions. The
+/// broker stores/removes retained messages here and queries them with MQTT
+/// topic filters (including `+` and `#`) when clients subscribe.
 #[async_trait]
 pub trait RetainedStorage: Send + Sync {
     /// Store a retained message for a topic

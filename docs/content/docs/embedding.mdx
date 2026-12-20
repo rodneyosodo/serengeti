@@ -229,24 +229,40 @@ Link with `-L<repo>/target/release -lserengeti` (and an rpath or
 
 ## Rust
 
-Rust applications can use the library API directly:
+Add the crate and embed the broker in-process:
+
+```bash
+cargo add serengeti
+```
 
 ```rust
-use serengeti::embedded::{EmbeddedBroker, EmbeddedConfig};
+use serengeti::embedded::EmbeddedBroker;
 
-let mut broker = EmbeddedBroker::start(EmbeddedConfig {
-    port: 0,
-    ..Default::default()
-})?;
-println!("MQTT on {}", broker.local_addr());
-// ... use the broker ...
-broker.shutdown()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut broker = EmbeddedBroker::start_default()?;
+    println!("MQTT on {}", broker.local_addr());
+    // ... use the broker ...
+    broker.shutdown()?;
+    Ok(())
+}
 ```
 
 `EmbeddedBroker` owns a runtime thread, reports the bound `local_addr()`,
 supports graceful `shutdown()` (and `Drop`), and accepts `auth_file` and
-`storage_path` in `EmbeddedConfig`. Lower-level embedders can call
-`Broker::bind` and `Broker::serve` with their own listener and runtime.
+`storage_path` via `EmbeddedConfig` (`EmbeddedBroker::start(EmbeddedConfig { ... })`).
+Lower-level embedders can call `Broker::bind` and `Broker::serve` with their own
+listener and runtime. API documentation is published on
+[docs.rs](https://docs.rs/serengeti), and the same crate provides the CLI via
+`cargo install serengeti`.
+
+Bundled examples (from a repository checkout):
+
+```bash
+cargo run --example embed            # start/stop an embedded broker
+cargo run --example embed_pubsub     # publish/subscribe with rumqttc
+cargo run --example embed_config     # auth file + Redb retained storage
+cargo run --example custom_listener  # Broker::bind / Broker::serve
+```
 
 ## WebAssembly
 

@@ -1,3 +1,10 @@
+//! Username/password authentication and ACL-based topic authorization.
+//!
+//! [`AuthManager`] is immutable and cheap to clone. It is loaded from a JSON
+//! [`AuthFile`] with users and per-user topic [`Permission`] rules. When
+//! constructed with [`AuthManager::new`] authentication is disabled and every
+//! client/operation is allowed.
+
 use crate::error::MqttError;
 use crate::utils::topic_matches;
 use serde::{Deserialize, Serialize};
@@ -6,30 +13,47 @@ use std::fs;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+/// JSON structure loaded from an auth file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthFile {
+    /// Valid username/password pairs.
     pub users: Vec<UserConfig>,
+    /// Per-user topic permissions.
     pub acls: Vec<AclEntry>,
 }
 
+/// A configured username and plaintext password from the auth file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
+    /// Username presented in CONNECT.
     pub username: String,
+    /// Password presented in CONNECT.
     pub password: String,
 }
 
+/// ACL entry associating a user with topic permissions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AclEntry {
+    /// User these permissions apply to.
     pub username: String,
+    /// Topic patterns and actions (`read`, `write`, `readwrite`/`all`).
     pub permissions: Vec<Permission>,
 }
 
+/// One topic permission rule: an MQTT topic filter and an action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Permission {
+    /// MQTT topic filter (wildcards `+`/`#` allowed).
     pub topic: String,
+    /// Action name: `read`/`subscribe`, `write`/`publish`, or `readwrite`/`all`.
     pub action: String,
 }
 
+/// Immutable authentication and authorization database.
+///
+/// Clones share the same underlying data through an [`Arc`]. Use
+/// [`AuthManager::from_file`] to enable authentication or
+/// [`AuthManager::new`] to leave it disabled.
 #[derive(Debug, Clone)]
 pub struct AuthManager {
     inner: Arc<AuthData>,
@@ -61,6 +85,7 @@ struct AclRule {
 }
 
 impl AuthManager {
+    /// Create a disabled auth manager that allows all clients and topics.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(AuthData {
@@ -71,6 +96,7 @@ impl AuthManager {
         }
     }
 
+    /// Load users and ACL rules from a Serengeti auth JSON file.
     pub fn from_file(path: &str) -> Result<Self, MqttError> {
         let content = fs::read_to_string(path)
             .map_err(|e| MqttError::ConfigError(format!("Failed to read auth file: {}", e)))?;
@@ -124,10 +150,13 @@ impl AuthManager {
         })
     }
 
+    /// Whether authentication and ACL checks are enabled.
     pub fn is_enabled(&self) -> bool {
         self.inner.enabled
     }
 
+    /// Validate a CONNECT username/password. Returns `true` when auth is
+    /// disabled or the credentials match a configured user.
     pub fn authenticate(&self, username: Option<&str>, password: Option<&str>) -> bool {
         if !self.inner.enabled {
             return true;
@@ -162,6 +191,7 @@ impl AuthManager {
         }
     }
 
+    /// Check whether `username` may publish to `topic` under its write ACLs.
     pub fn can_publish(&self, username: &str, topic: &str) -> bool {
         if !self.inner.enabled {
             return true;
@@ -184,6 +214,7 @@ impl AuthManager {
         false
     }
 
+    /// Check whether `username` may subscribe to `topic` under its read ACLs.
     pub fn can_subscribe(&self, username: &str, topic: &str) -> bool {
         if !self.inner.enabled {
             return true;

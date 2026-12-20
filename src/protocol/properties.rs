@@ -336,11 +336,14 @@ fn byte_flag(value: u8) -> Result<bool, MqttError> {
 /// A `key=value` MQTT User Property (0x26). May repeat; keys may repeat.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProperty {
+    /// User property key.
     pub key: String,
+    /// User property value.
     pub value: String,
 }
 
 impl UserProperty {
+    /// Create a user property pair.
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             key: key.into(),
@@ -368,14 +371,23 @@ fn encode_binary_property(buf: &mut BytesMut, id: u8, value: &[u8]) {
 /// CONNECT properties (3.1.2.11).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConnectProperties {
+    /// Session Expiry Interval in seconds.
     pub session_expiry_interval: Option<u32>,
+    /// Receive Maximum (in-flight QoS 1/2 limit).
     pub receive_maximum: Option<u16>,
+    /// Maximum Packet Size accepted by the client.
     pub maximum_packet_size: Option<u32>,
+    /// Topic Alias Maximum accepted by the client.
     pub topic_alias_maximum: Option<u16>,
+    /// Request Response Information flag.
     pub request_response_information: Option<bool>,
+    /// Request Problem Information flag.
     pub request_problem_information: Option<bool>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
+    /// Enhanced authentication method.
     pub authentication_method: Option<String>,
+    /// Enhanced authentication data.
     pub authentication_data: Option<Bytes>,
 }
 
@@ -484,22 +496,39 @@ impl ConnectProperties {
 /// CONNACK properties (3.2.2.3).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConnackProperties {
+    /// Session Expiry Interval in seconds.
     pub session_expiry_interval: Option<u32>,
+    /// Server Receive Maximum.
     pub receive_maximum: Option<u16>,
+    /// Maximum QoS supported by the server.
     pub maximum_qos: Option<u8>,
+    /// Whether retained messages are available.
     pub retain_available: Option<u8>,
+    /// Maximum packet size accepted by the server.
     pub maximum_packet_size: Option<u32>,
+    /// Server-assigned client identifier.
     pub assigned_client_identifier: Option<String>,
+    /// Topic Alias Maximum accepted by the server.
     pub topic_alias_maximum: Option<u16>,
+    /// Human-readable reason string.
     pub reason_string: Option<String>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
+    /// Whether wildcard subscriptions are available.
     pub wildcard_subscription_available: Option<u8>,
+    /// Whether subscription identifiers are available.
     pub subscription_identifiers_available: Option<u8>,
+    /// Whether shared subscriptions are available.
     pub shared_subscription_available: Option<u8>,
+    /// Server Keep Alive override.
     pub server_keep_alive: Option<u16>,
+    /// Response information for request/response flows.
     pub response_information: Option<String>,
+    /// Alternate server reference.
     pub server_reference: Option<String>,
+    /// Enhanced authentication method.
     pub authentication_method: Option<String>,
+    /// Enhanced authentication data.
     pub authentication_data: Option<Bytes>,
 }
 
@@ -683,13 +712,21 @@ impl ConnackProperties {
 /// assigned per connection and stripped before a message is retained.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PublishProperties {
+    /// Payload Format Indicator (0 = bytes, 1 = UTF-8).
     pub payload_format_indicator: Option<u8>,
+    /// Message Expiry Interval in seconds.
     pub message_expiry_interval: Option<u32>,
+    /// Topic Alias (delivery-scoped).
     pub topic_alias: Option<u16>,
+    /// Response Topic for request/response flows.
     pub response_topic: Option<String>,
+    /// Correlation Data for request/response flows.
     pub correlation_data: Option<Bytes>,
+    /// Subscription Identifiers (delivery-scoped).
     pub subscription_identifiers: Vec<u32>,
+    /// Content Type string.
     pub content_type: Option<String>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
 }
 
@@ -808,12 +845,19 @@ impl PublishProperties {
 /// Will properties (3.1.3.2), carried in CONNECT before the Will Topic.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WillProperties {
+    /// Will Delay Interval in seconds.
     pub will_delay_interval: Option<u32>,
+    /// Payload Format Indicator (0 = bytes, 1 = UTF-8).
     pub payload_format_indicator: Option<u8>,
+    /// Message Expiry Interval in seconds.
     pub message_expiry_interval: Option<u32>,
+    /// Content Type string.
     pub content_type: Option<String>,
+    /// Response Topic for request/response flows.
     pub response_topic: Option<String>,
+    /// Correlation Data for request/response flows.
     pub correlation_data: Option<Bytes>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
 }
 
@@ -914,7 +958,9 @@ impl WillProperties {
 /// Reason String and User Property only (3.4.2.2 and siblings).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AckProperties {
+    /// Human-readable reason string.
     pub reason_string: Option<String>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
 }
 
@@ -957,7 +1003,9 @@ impl AckProperties {
 /// SUBSCRIBE properties (3.8.2.1).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubscribeProperties {
+    /// Subscription Identifier attached to all filters in the SUBSCRIBE.
     pub subscription_identifier: Option<u32>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
 }
 
@@ -1004,6 +1052,7 @@ impl SubscribeProperties {
 /// UNSUBSCRIBE properties (3.10.2.1): User Property only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnsubscribeProperties {
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
 }
 
@@ -1030,9 +1079,13 @@ impl UnsubscribeProperties {
 /// DISCONNECT properties (3.14.2.2).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisconnectProperties {
+    /// Updated Session Expiry Interval in seconds.
     pub session_expiry_interval: Option<u32>,
+    /// Human-readable reason string.
     pub reason_string: Option<String>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
+    /// Alternate server reference.
     pub server_reference: Option<String>,
 }
 
@@ -1087,9 +1140,13 @@ impl DisconnectProperties {
 /// AUTH properties (3.15.2.2).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuthProperties {
+    /// Enhanced authentication method.
     pub authentication_method: Option<String>,
+    /// Enhanced authentication data.
     pub authentication_data: Option<Bytes>,
+    /// Human-readable reason string.
     pub reason_string: Option<String>,
+    /// MQTT 5.0 user properties.
     pub user_properties: Vec<UserProperty>,
 }
 

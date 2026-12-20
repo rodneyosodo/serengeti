@@ -6,7 +6,7 @@
 //! the language SDKs in `sdks/`.
 //!
 //! ```no_run
-//! use serengeti::embedded::{EmbeddedBroker, EmbeddedConfig};
+//! use serengeti::{EmbeddedBroker, EmbeddedConfig};
 //!
 //! let mut broker = EmbeddedBroker::start(EmbeddedConfig {
 //!     host: "127.0.0.1".into(),
@@ -17,6 +17,25 @@
 //! println!("MQTT on {}", broker.local_addr());
 //! // connect an MQTT client to broker.local_addr(), then:
 //! broker.shutdown().expect("shutdown");
+//! ```
+//!
+//! For authentication, persistent retained storage, or a fixed port:
+//!
+//! ```no_run
+//! use serengeti::{EmbeddedBroker, EmbeddedConfig};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut broker = EmbeddedBroker::start(EmbeddedConfig {
+//!     port: 1883,
+//!     auth_file: Some("auth.json".into()),
+//!     storage_path: Some("retained.redb".into()),
+//!     worker_threads: 2,
+//!     ..Default::default()
+//! })?;
+//! println!("MQTT on {}", broker.local_addr());
+//! broker.shutdown()?;
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::auth::AuthManager;
@@ -44,11 +63,17 @@ pub struct EmbeddedConfig {
     /// TCP port. `0` asks the OS for a free port; read the real port from
     /// [`EmbeddedBroker::port`] / [`EmbeddedBroker::local_addr`].
     pub port: u16,
+    /// Socket send/receive buffer size in bytes.
     pub buffer_size: usize,
+    /// TCP listen backlog.
     pub socket_backlog: isize,
+    /// Maximum bytes buffered for an incoming client packet.
     pub max_read_buffer_size: usize,
+    /// Maximum cumulative encoded retained-delivery buffer size for a client.
     pub max_retained_buffer_size: usize,
+    /// Maximum packet errors tolerated before disconnecting a client.
     pub max_packet_errors: usize,
+    /// Timeout in seconds when sending to a slow subscriber queue.
     pub message_send_timeout: usize,
     /// Tokio worker threads for the broker runtime; 0 picks half the
     /// CPUs available to the process (minimum 1).
@@ -82,10 +107,13 @@ impl Default for EmbeddedConfig {
 /// Errors from starting or stopping an embedded broker.
 #[derive(Debug, thiserror::Error)]
 pub enum EmbeddedError {
+    /// Invalid configuration or a failure to load the auth file/storage.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    /// The runtime thread could not start or bind the listener.
     #[error("failed to start broker: {0}")]
     StartFailed(String),
+    /// The broker returned an error while serving or shutting down.
     #[error("broker error: {0}")]
     Broker(String),
 }
@@ -104,6 +132,15 @@ pub struct EmbeddedBroker {
 }
 
 impl EmbeddedBroker {
+    /// Start a broker with defaults: loopback `127.0.0.1`, an OS-assigned free
+    /// port, in-memory retained storage, and authentication disabled.
+    ///
+    /// Read the actual endpoint from [`local_addr`](EmbeddedBroker::local_addr)
+    /// (or [`port`](EmbeddedBroker::port)).
+    pub fn start_default() -> Result<Self, EmbeddedError> {
+        Self::start(EmbeddedConfig::default())
+    }
+
     /// Build the broker state, bind the listener, and start serving on a
     /// background runtime thread. Returns once the listener is accepting.
     pub fn start(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
@@ -303,6 +340,15 @@ mod tests {
         let addr = bound.local_addr();
         assert_ne!(addr.port(), 0);
         assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+    }
+
+    #[test]
+    fn embedded_broker_starts_with_defaults() {
+        let mut broker = EmbeddedBroker::start_default().unwrap();
+        assert_eq!(broker.host(), "127.0.0.1");
+        assert_ne!(broker.port(), 0);
+        assert_eq!(broker.local_addr().ip().to_string(), "127.0.0.1");
+        broker.shutdown().unwrap();
     }
 
     #[tokio::test]

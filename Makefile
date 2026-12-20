@@ -3,7 +3,7 @@ REVISION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CREATED ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 DOCKER_IMAGE_NAME_PREFIX ?= ghcr.io/rodneyosodo/serengeti
 
-.PHONY: all clean docker docker_push latest release print-meta wasm wasm-test wasm-bench ffi sdk-test embedded-bench
+.PHONY: all clean docker docker_push latest release print-meta wasm wasm-test wasm-bench ffi sdk-test embedded-bench package
 
 all: build
 
@@ -33,6 +33,9 @@ sdk-test: ffi
 
 embedded-bench:
 	bash benchmark/embedded-compare.sh
+
+package:
+	cargo package --locked -p serengeti
 
 clean:
 	rm -rf target

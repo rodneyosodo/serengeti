@@ -1,3 +1,9 @@
+//! Idle-connection parking loop.
+//!
+//! Connections without subscriptions or QoS state are parked in a shared
+//! kernel `poll` loop instead of occupying a Tokio task and session
+//! allocation. The internal `ParkingLot` is used by [`crate::broker::Broker`].
+
 use crate::auth::AuthManager;
 #[cfg(target_family = "wasm")]
 use crate::broker::session::SessionStream;

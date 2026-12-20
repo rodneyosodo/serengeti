@@ -1,3 +1,9 @@
+//! Topic trie for O(L) wildcard subscription matching.
+//!
+//! `TopicTrie` maps MQTT topic filters (including `+`, `#` and shared
+//! subscription inner filters) to the `SubscriberId`s that should receive a
+//! publish.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -370,6 +376,7 @@ pub struct TopicTrie {
 }
 
 impl TopicTrie {
+    /// Create an empty topic trie.
     pub fn new() -> Self {
         Self::default()
     }
