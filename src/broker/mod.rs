@@ -28,6 +28,25 @@ pub struct Broker {
     auth_manager: AuthManager,
 }
 
+/// A bound MQTT listener, created by [`Broker::bind`] and passed to
+/// [`Broker::serve`]. Exposing the bound listener lets embedders listen
+/// on port 0 (an OS-assigned port) and learn the real address before the
+/// accept loop starts.
+pub struct BoundBroker {
+    #[cfg(not(target_family = "wasm"))]
+    listener: TcpListener,
+    #[cfg(target_family = "wasm")]
+    listener: std::net::TcpListener,
+    local_addr: std::net::SocketAddr,
+}
+
+impl BoundBroker {
+    /// The socket address the listener is actually bound to.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+}
+
 impl Broker {
     pub fn new() -> Self {
         Self {
@@ -53,18 +72,14 @@ impl Broker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run(
+    /// Bind an MQTT listener without serving yet. Call this from inside a
+    /// Tokio runtime context on native targets.
+    pub fn bind(
         &self,
         addr: &str,
         buffer_size: usize,
         socket_backlog: isize,
-        max_read_buffer_size: usize,
-        max_retained_buffer_size: usize,
-        max_packet_errors: usize,
-        message_send_timeout: usize,
-        shutdown_token: CancellationToken,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<BoundBroker, Box<dyn std::error::Error>> {
         let addr: std::net::SocketAddr = addr.parse()?;
         // Native: socket2 listener with tuned buffers, converted to a
         // Tokio listener. Wasm: plain std listener (no socket2/Tokio
@@ -97,7 +112,54 @@ impl Broker {
             listener.set_nonblocking(true)?;
             listener
         };
-        info!("MQTT Broker listening on {}", addr);
+        let local_addr = listener.local_addr()?;
+        Ok(BoundBroker {
+            listener,
+            local_addr,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run(
+        &self,
+        addr: &str,
+        buffer_size: usize,
+        socket_backlog: isize,
+        max_read_buffer_size: usize,
+        max_retained_buffer_size: usize,
+        max_packet_errors: usize,
+        message_send_timeout: usize,
+        shutdown_token: CancellationToken,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = self.bind(addr, buffer_size, socket_backlog)?;
+        self.serve(
+            listener,
+            buffer_size,
+            max_read_buffer_size,
+            max_retained_buffer_size,
+            max_packet_errors,
+            message_send_timeout,
+            shutdown_token,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve(
+        &self,
+        listener: BoundBroker,
+        buffer_size: usize,
+        max_read_buffer_size: usize,
+        max_retained_buffer_size: usize,
+        max_packet_errors: usize,
+        message_send_timeout: usize,
+        shutdown_token: CancellationToken,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let BoundBroker {
+            listener,
+            local_addr,
+        } = listener;
+        info!("MQTT Broker listening on {}", local_addr);
 
         // Wasm sessions poll std sockets via registered wakers; the
         // ticker that services them must be part of the broker

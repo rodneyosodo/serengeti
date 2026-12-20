@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod broker;
 pub mod config;
+#[cfg(not(target_family = "wasm"))]
+pub mod embedded;
 pub mod error;
 pub mod protocol;
 pub mod selftest;

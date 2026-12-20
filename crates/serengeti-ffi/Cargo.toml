@@ -1,0 +1,19 @@
+[package]
+name = "serengeti-ffi"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "C ABI for embedding the Serengeti MQTT broker in Python, Node.js, Java, C#, Go, and C/C++"
+publish = false
+
+[lib]
+name = "serengeti"
+crate-type = ["cdylib", "staticlib"]
+# The C ABI is documented in sdks/c/include/serengeti.h; skipping rustdoc
+# avoids an output-name collision with the core `serengeti` rlib.
+doc = false
+
+[dependencies]
+serengeti-core = { package = "serengeti", path = "../.." }
+serde_json = "1.0"

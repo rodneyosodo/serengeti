@@ -1082,6 +1082,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "serengeti-ffi"
+version = "0.7.0"
+dependencies = [
+ "serde_json",
+ "serengeti",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
