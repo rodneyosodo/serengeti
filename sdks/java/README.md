@@ -14,7 +14,7 @@ cargo build --release -p serengeti-ffi
 # Windows: target/release/serengeti.dll
 ```
 
-The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory), the `serengeti.library` system property, `target/release` / `target/debug` next to the current directory or its parents, or the system loader.
+The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory), the `serengeti.library` system property, or `target/release` / `target/debug` next to the current directory or its parents. It does not search system library directories; set `SERENGETI_LIBRARY` (or `-Dserengeti.library`) to an explicit library path when installing it elsewhere.
 
 ## Add to your project
 

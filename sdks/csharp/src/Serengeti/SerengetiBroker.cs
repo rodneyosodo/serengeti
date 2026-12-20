@@ -133,6 +133,7 @@ public sealed class SerengetiBroker : IDisposable
             return;
         }
         int rc = NativeBrokerStop(_handle);
+        _running = false;
         if (rc != 0)
         {
             IntPtr error = NativeBrokerLastError(_handle);
@@ -141,7 +142,6 @@ public sealed class SerengetiBroker : IDisposable
                 : Marshal.PtrToStringUTF8(error) ?? "unknown error";
             throw new InvalidOperationException($"failed to stop embedded broker: {message}");
         }
-        _running = false;
     }
 
     public void Dispose()

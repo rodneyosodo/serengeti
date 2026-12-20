@@ -29,6 +29,11 @@ export SERENGETI_LIBRARY="$LIB_DIR/$LIB_NAME"
 }
 echo "==> native library: $SERENGETI_LIBRARY"
 
+if ! cmp -s sdks/c/include/serengeti.h sdks/go/serengeti.h; then
+    echo "sdks/go/serengeti.h is out of sync with sdks/c/include/serengeti.h" >&2
+    exit 1
+fi
+
 echo "==> C/C++ header smoke test"
 CC_BIN="${CC:-cc}"
 C_EXAMPLE="$(mktemp "${TMPDIR:-/tmp}/serengeti-c-example.XXXXXX")"

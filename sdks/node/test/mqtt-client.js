@@ -57,11 +57,11 @@ class MiniMqttClient {
         multiplier *= 128;
         if (index > 5) {
           this.error = new Error("malformed MQTT remaining length");
-          return;
+          break;
         }
       }
-      if (!complete) return;
-      if (this.buffer.length < index + value) return;
+      if (!complete) break;
+      if (this.buffer.length < index + value) break;
       const typeFlags = this.buffer[0];
       const body = Buffer.from(this.buffer.subarray(index, index + value));
       this.buffer = this.buffer.subarray(index + value);

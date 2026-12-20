@@ -38,6 +38,7 @@ WORK="${SERENGETI_EMBEDDED_BENCH_DIR:-/tmp/serengeti-embedded-bench}"
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
+WORK="$(cd "$WORK" && pwd)"
 
 case "$(uname -s)" in
 Darwin) LIB_NAME="libserengeti.dylib" ;;
@@ -123,7 +124,9 @@ cleanup() {
         done
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 start_embedded() {
     local name=$1 port=$2

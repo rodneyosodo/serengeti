@@ -34,7 +34,8 @@ Because cgo links against `libserengeti`, point the linker at the native library
 export CGO_LDFLAGS="-L/path/to/serengeti/target/release -Wl,-rpath,/path/to/serengeti/target/release"
 ```
 
-The header is found automatically via `#cgo CFLAGS: -I${SRCDIR}/../c/include`.
+The C header is packaged inside this module (`serengeti.h`) and found
+automatically via `#cgo CFLAGS: -I${SRCDIR}`.
 
 ## Quickstart
 

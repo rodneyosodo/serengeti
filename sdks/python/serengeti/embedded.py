@@ -7,6 +7,7 @@ import ctypes.util
 import json
 import os
 import platform
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -80,7 +81,8 @@ def _load_library() -> ctypes.CDLL:
         if not candidate.exists():
             continue
         try:
-            _LIB = _configure(ctypes.CDLL(str(candidate)))
+            resolved = str(candidate.resolve())
+            _LIB = _configure(ctypes.CDLL(resolved))
             return _LIB
         except OSError as exc:
             tried.append(f"  load error: {exc}")
@@ -173,6 +175,7 @@ class SerengetiBroker:
                 payload[key] = value
 
         self._lib = _load_library()
+        self._lock = threading.RLock()
         self._handle: Optional[int] = None
         self._host = str(payload.get("host", host))
         self._running = False
@@ -180,16 +183,17 @@ class SerengetiBroker:
 
     def _start(self, payload: Dict[str, Any]) -> None:
         raw = json.dumps(payload).encode("utf-8")
-        error = ctypes.c_void_p()
-        handle = self._lib.serengeti_broker_start(raw, ctypes.byref(error))
-        if not handle:
-            message = "failed to start embedded broker"
-            if error.value:
-                message = ctypes.string_at(error.value).decode("utf-8", "replace")
-                self._lib.serengeti_string_free(error.value)
-            raise RuntimeError(message)
-        self._handle = handle
-        self._running = True
+        with self._lock:
+            error = ctypes.c_void_p()
+            handle = self._lib.serengeti_broker_start(raw, ctypes.byref(error))
+            if not handle:
+                message = "failed to start embedded broker"
+                if error.value:
+                    message = ctypes.string_at(error.value).decode("utf-8", "replace")
+                    self._lib.serengeti_string_free(error.value)
+                raise RuntimeError(message)
+            self._handle = handle
+            self._running = True
 
     @classmethod
     def start(cls, **kwargs: Any) -> "SerengetiBroker":
@@ -204,9 +208,10 @@ class SerengetiBroker:
     @property
     def port(self) -> int:
         """The actual bound TCP port (resolved when port=0 was requested)."""
-        if not self._handle:
-            raise RuntimeError("broker handle is closed")
-        return int(self._lib.serengeti_broker_port(self._handle))
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("broker handle is closed")
+            return int(self._lib.serengeti_broker_port(self._handle))
 
     @property
     def address(self) -> tuple[str, int]:
@@ -219,22 +224,28 @@ class SerengetiBroker:
 
     def stop(self) -> None:
         """Gracefully stop the broker. Idempotent."""
-        if not self._handle or not self._running:
-            return
-        rc = self._lib.serengeti_broker_stop(self._handle)
-        if rc != 0:
-            message = self._lib.serengeti_broker_last_error(self._handle)
-            text = message.decode("utf-8", "replace") if message else "unknown error"
-            raise RuntimeError(f"failed to stop broker: {text}")
-        self._running = False
+        with self._lock:
+            if not self._handle or not self._running:
+                return
+            rc = self._lib.serengeti_broker_stop(self._handle)
+            self._running = False
+            if rc != 0:
+                message = self._lib.serengeti_broker_last_error(self._handle)
+                text = (
+                    message.decode("utf-8", "replace")
+                    if message
+                    else "unknown error"
+                )
+                raise RuntimeError(f"failed to stop broker: {text}")
 
     def close(self) -> None:
         """Stop the broker and release its native handle. Idempotent."""
-        if not self._handle:
-            return
-        handle, self._handle = self._handle, None
-        self._running = False
-        self._lib.serengeti_broker_free(handle)
+        with self._lock:
+            if not self._handle:
+                return
+            handle, self._handle = self._handle, None
+            self._running = False
+            self._lib.serengeti_broker_free(handle)
 
     def __enter__(self) -> "SerengetiBroker":
         return self
@@ -249,6 +260,7 @@ class SerengetiBroker:
             pass
 
     def __repr__(self) -> str:
-        if self._handle:
-            return f"SerengetiBroker(host={self.host!r}, port={self.port})"
-        return "SerengetiBroker(closed)"
+        with self._lock:
+            if self._handle:
+                return f"SerengetiBroker(host={self.host!r}, port={self.port})"
+            return "SerengetiBroker(closed)"

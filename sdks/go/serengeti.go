@@ -6,13 +6,14 @@
 //
 // Build or test with cgo pointing at it, for example:
 //
-//	CGO_LDFLAGS="-L$PWD/target/release -Wl,-rpath,$PWD/target/release" go test ./...
+//	cd sdks/go
+//	CGO_LDFLAGS="-L$PWD/../../target/release -Wl,-rpath,$PWD/../../target/release" go test ./...
 //
 // or install libserengeti in a standard linker/library path.
 package serengeti
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../c/include
+#cgo CFLAGS: -I${SRCDIR}
 #cgo LDFLAGS: -lserengeti
 #include <stdlib.h>
 #include "serengeti.h"
@@ -152,6 +153,7 @@ func (b *Broker) stopLocked() error {
 		return nil
 	}
 	rc := C.serengeti_broker_stop(b.handle)
+	b.running = false
 	if rc != 0 {
 		message := "failed to stop embedded broker"
 		if cMessage := C.serengeti_broker_last_error(b.handle); cMessage != nil {
@@ -159,7 +161,6 @@ func (b *Broker) stopLocked() error {
 		}
 		return errors.New(message)
 	}
-	b.running = false
 	return nil
 }
 

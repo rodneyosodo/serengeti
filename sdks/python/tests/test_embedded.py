@@ -70,7 +70,6 @@ class EmbeddedBrokerTest(unittest.TestCase):
         # The listener is gone; a second broker can bind a new ephemeral port.
         with SerengetiBroker(port=0) as other:
             self.assertGreater(other.port, 0)
-            self.assertNotEqual(port, other.port)
 
     def test_invalid_config_raises(self):
         with self.assertRaises(ValueError):

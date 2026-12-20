@@ -1,5 +1,6 @@
 import io.serengeti.SerengetiBroker;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
@@ -92,6 +93,9 @@ public final class PubSubExample {
         int encoded;
         do {
             encoded = in.read();
+            if (encoded < 0) {
+                throw new IOException("unexpected EOF reading remaining length");
+            }
             value += (encoded & 0x7f) * multiplier;
             multiplier *= 128;
         } while ((encoded & 0x80) != 0);

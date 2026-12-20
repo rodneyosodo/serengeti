@@ -66,7 +66,7 @@ Every SDK accepts the same options (missing fields use defaults):
 | `buffer_size` | `524288` | Socket buffer size |
 | `socket_backlog` | `1024` | TCP listen backlog |
 | `max_read_buffer_size` | `10485760` | Maximum client read buffer |
-| `max_retained_buffer_size` | `1048576` | Maximum retained message size |
+| `max_retained_buffer_size` | `1048576` | Maximum cumulative encoded retained-delivery buffer size |
 | `max_packet_errors` | `100` | Packet errors before disconnect |
 | `message_send_timeout` | `5` | Send timeout in seconds |
 | `worker_threads` | `0` | Runtime worker threads; 0 = half the CPUs available (min 1) |
@@ -109,7 +109,7 @@ const { SerengetiBroker } = require("./sdks/node");
 const broker = new SerengetiBroker();   // or { host, port, authFile, storagePath }
 console.log(broker.address);            // 127.0.0.1:<port>
 // connect mqtt.js or any MQTT client to broker.host and broker.port
-broker.close();                         // or broker.stop(); using also works
+broker.close();                         // or broker.stop(); `using` requires Node 24+
 ```
 
 Options use camelCase (`authFile`, `storagePath`, ...) or snake_case; unknown

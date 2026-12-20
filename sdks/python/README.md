@@ -31,6 +31,13 @@ export PYTHONPATH="$PWD/sdks/python"
 
 ## Quickstart
 
+The quickstart uses the `paho-mqtt` 2+ client library (install it separately;
+it is not a dependency of the Serengeti SDK):
+
+```bash
+pip install "paho-mqtt>=2"
+```
+
 ```python
 from serengeti import SerengetiBroker
 import paho.mqtt.client as mqtt  # or any MQTT 3.1.1/5.0 client

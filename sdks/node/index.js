@@ -55,13 +55,22 @@ function libraryCandidates() {
   return candidates;
 }
 
-function findLibrary() {
+function discoverLibrary() {
   const candidates = libraryCandidates();
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       return candidate;
     }
   }
+  return null;
+}
+
+function findLibrary() {
+  const found = discoverLibrary();
+  if (found) {
+    return found;
+  }
+  const candidates = libraryCandidates();
   throw new Error(
     "Could not find libserengeti. Build it with " +
       "`cargo build --release -p serengeti-ffi` and set SERENGETI_LIBRARY " +
@@ -113,7 +122,7 @@ class SerengetiBroker {
   constructor(options = {}) {
     const native = loadAddon();
     const payload = normalizeOptions(options);
-    const libraryPath = findLibrary();
+    const libraryPath = discoverLibrary();
     const started = native.start(JSON.stringify(payload), libraryPath);
     this._native = native;
     this._handle = started.handle;
@@ -185,7 +194,7 @@ if (typeof Symbol.dispose === "symbol") {
 }
 
 function libraryVersion() {
-  return loadAddon().version(findLibrary());
+  return loadAddon().version(discoverLibrary());
 }
 
 module.exports = {

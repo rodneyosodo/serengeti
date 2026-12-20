@@ -65,12 +65,14 @@ internal sealed class MiniClient : IDisposable
     private (int Flags, byte[] Body) ReadPacket()
     {
         int flags = _stream.ReadByte();
+        if (flags < 0) throw new IOException("connection closed");
         int multiplier = 1;
         int length = 0;
         int encoded;
         do
         {
             encoded = _stream.ReadByte();
+            if (encoded < 0) throw new IOException("unexpected EOF reading remaining length");
             length += (encoded & 0x7f) * multiplier;
             multiplier *= 128;
         } while ((encoded & 0x80) != 0);

@@ -15,7 +15,7 @@ cargo build --release -p serengeti-ffi
 # -> target/release/libserengeti.so  (or .dylib / serengeti.dll)
 ```
 
-The SDKs locate the library from `SERENGETI_LIBRARY` (a file path or directory containing it), or from `target/release` / `target/debug` next to the current directory or repository root. On Linux/macOS you can also install it into the system library path. The Go SDK links with cgo; set `CGO_LDFLAGS` as shown below or install the library system-wide.
+The SDKs locate the library from `SERENGETI_LIBRARY` (a file path or directory containing it), or from `target/release` / `target/debug` next to the current directory or repository root. Python, Node.js, C#, and C/C++ additionally fall back to the system loader when no filesystem candidate matches (Node.js passes the bare library name to `dlopen`; C# uses `NativeLibrary.TryLoad`; Python uses `ctypes.util.find_library`). Java does not search system library directories: when installing `libserengeti` outside the repository/package candidates, set `SERENGETI_LIBRARY` (or `-Dserengeti.library`) to its path. The Go SDK links with cgo; set `CGO_LDFLAGS` as shown below or install the library system-wide.
 
 Each SDK directory has its own README with install steps, quickstart, API, and test commands; the same guides are also in the documentation site under [Embedding](https://github.com/rodneyosodo/serengeti/tree/main/docs/content/docs).
 
@@ -24,7 +24,7 @@ Each SDK directory has its own README with install steps, quickstart, API, and t
 | Language  | SDK path                                             | Requirement                                                                            |
 | --------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Python    | [`python/`](./python) · [README](./python/README.md) | Python 3.9+ (`ctypes`, stdlib only); `paho-mqtt` for the example/tests                 |
-| Node.js   | [`node/`](./node) · [README](./node/README.md)       | Node 18+ and a C compiler to build the tiny N-API shim                                 |
+| Node.js   | [`node/`](./node) · [README](./node/README.md)       | Node 18+ and a C compiler to build the tiny N-API shim (Linux/macOS build script; Windows requires rebuilding with MSVC) |
 | Java      | [`java/`](./java) · [README](./java/README.md)       | JDK 22+ (Foreign Function & Memory API); run with `--enable-native-access=ALL-UNNAMED` |
 | C# / .NET | [`csharp/`](./csharp) · [README](./csharp/README.md) | .NET 8 SDK/runtime                                                                     |
 | Go        | [`go/`](./go) · [README](./go/README.md)             | Go 1.22+ with cgo and a C compiler                                                     |
@@ -62,7 +62,7 @@ const { SerengetiBroker } = require("./sdks/node");
 const broker = new SerengetiBroker(); // { host, port, authFile, ... }
 console.log(broker.address); // 127.0.0.1:<port>
 // connect any MQTT client to broker.host and broker.port
-broker.close(); // or broker.stop(), or `using`
+broker.close(); // or broker.stop(); `using` requires Node 24+
 ```
 
 Options use camelCase (`authFile`, `storagePath`, `bufferSize`, ...) or snake_case JSON names; unknown options throw `TypeError`. Methods: `start()` static factory, `.stop()`, `.close()`, `Symbol.dispose`; properties `.host`, `.port`, `.address`, `.running`, `.version`; module exports `findLibrary()` and `libraryVersion()`.
@@ -163,7 +163,7 @@ Every SDK accepts the same snake_case options (JSON in FFI, kwargs/options in wr
 | `buffer_size`              | `524288`      | Socket send/receive buffer size.                                       |
 | `socket_backlog`           | `1024`        | TCP listen backlog.                                                    |
 | `max_read_buffer_size`     | `10485760`    | Maximum client read buffer.                                            |
-| `max_retained_buffer_size` | `1048576`     | Maximum retained message size.                                         |
+| `max_retained_buffer_size` | `1048576`     | Maximum cumulative encoded retained-delivery buffer size.              |
 | `max_packet_errors`        | `100`         | Packet errors before disconnect.                                       |
 | `message_send_timeout`     | `5`           | QoS 1/2 send timeout in seconds.                                       |
 | `worker_threads`           | `0`           | Tokio worker threads; 0 = half available CPUs (min 1).                 |

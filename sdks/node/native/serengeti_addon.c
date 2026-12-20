@@ -8,6 +8,7 @@
 #include <node_api.h>
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,8 @@ typedef void (*free_fn)(SerengetiBroker *);
 typedef void (*string_free_fn)(char *);
 typedef const char *(*version_fn)(void);
 
+static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_loaded = 0;
 static void *g_library = NULL;
 static start_fn g_start = NULL;
 static port_fn g_port = NULL;
@@ -39,7 +42,9 @@ typedef struct {
 
 static int load_symbols(const char *library_path, char *error,
                         size_t error_len) {
-  if (g_library != NULL) {
+  pthread_mutex_lock(&g_init_mutex);
+  if (g_loaded) {
+    pthread_mutex_unlock(&g_init_mutex);
     return 0;
   }
   const char *candidates[4];
@@ -51,10 +56,11 @@ static int load_symbols(const char *library_path, char *error,
   candidates[count++] = "libserengeti.dylib";
   candidates[count++] = "serengeti.dll";
 
+  void *library = NULL;
   char first_error[512] = {0};
   for (int i = 0; i < count; i++) {
-    g_library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
-    if (g_library != NULL) {
+    library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (library != NULL) {
       break;
     }
     const char *dl_error = dlerror();
@@ -62,33 +68,57 @@ static int load_symbols(const char *library_path, char *error,
       snprintf(first_error, sizeof(first_error), "%s", dl_error);
     }
   }
-  if (g_library == NULL) {
+  if (library == NULL) {
     snprintf(error, error_len, "could not load libserengeti: %s",
              first_error[0] ? first_error : "dlopen failed");
+    pthread_mutex_unlock(&g_init_mutex);
     return -1;
   }
 
+  start_fn start = NULL;
+  port_fn port = NULL;
+  host_fn host = NULL;
+  last_error_fn last_error = NULL;
+  stop_fn stop = NULL;
+  free_fn free_broker = NULL;
+  string_free_fn string_free = NULL;
+  version_fn version = NULL;
+
 #define LOAD_SYMBOL(slot, symbol)                                              \
   do {                                                                         \
-    void *raw = dlsym(g_library, #symbol);                                     \
+    void *raw = dlsym(library, #symbol);                                       \
     if (raw == NULL) {                                                         \
       snprintf(error, error_len, "missing symbol %s", #symbol);                \
-      dlclose(g_library);                                                      \
-      g_library = NULL;                                                        \
+      dlclose(library);                                                        \
+      pthread_mutex_unlock(&g_init_mutex);                                     \
       return -1;                                                               \
     }                                                                          \
     memcpy(&(slot), &raw, sizeof(raw));                                        \
   } while (0)
 
-  LOAD_SYMBOL(g_start, serengeti_broker_start);
-  LOAD_SYMBOL(g_port, serengeti_broker_port);
-  LOAD_SYMBOL(g_host, serengeti_broker_host);
-  LOAD_SYMBOL(g_last_error, serengeti_broker_last_error);
-  LOAD_SYMBOL(g_stop, serengeti_broker_stop);
-  LOAD_SYMBOL(g_free, serengeti_broker_free);
-  LOAD_SYMBOL(g_string_free, serengeti_string_free);
-  LOAD_SYMBOL(g_version, serengeti_version);
+  LOAD_SYMBOL(start, serengeti_broker_start);
+  LOAD_SYMBOL(port, serengeti_broker_port);
+  LOAD_SYMBOL(host, serengeti_broker_host);
+  LOAD_SYMBOL(last_error, serengeti_broker_last_error);
+  LOAD_SYMBOL(stop, serengeti_broker_stop);
+  LOAD_SYMBOL(free_broker, serengeti_broker_free);
+  LOAD_SYMBOL(string_free, serengeti_string_free);
+  LOAD_SYMBOL(version, serengeti_version);
 #undef LOAD_SYMBOL
+
+  // Publish all symbols together; failed loads leave g_loaded false so later
+  // calls can retry initialization.
+  g_library = library;
+  g_start = start;
+  g_port = port;
+  g_host = host;
+  g_last_error = last_error;
+  g_stop = stop;
+  g_free = free_broker;
+  g_string_free = string_free;
+  g_version = version;
+  g_loaded = 1;
+  pthread_mutex_unlock(&g_init_mutex);
   return 0;
 }
 
@@ -134,8 +164,11 @@ static void finalize_handle(napi_env env, void *data, void *hint) {
   if (box == NULL) {
     return;
   }
-  if (box->broker != NULL && g_free != NULL) {
-    g_free(box->broker);
+  pthread_mutex_lock(&g_init_mutex);
+  free_fn free_broker = g_free;
+  pthread_mutex_unlock(&g_init_mutex);
+  if (box->broker != NULL && free_broker != NULL) {
+    free_broker(box->broker);
     box->broker = NULL;
   }
   free(box);
@@ -165,25 +198,36 @@ static napi_value start_broker(napi_env env, napi_callback_info info) {
   }
   free(library_path);
 
+  pthread_mutex_lock(&g_init_mutex);
+  start_fn fn_start = g_start;
+  port_fn fn_port = g_port;
+  host_fn fn_host = g_host;
+  string_free_fn fn_string_free = g_string_free;
+  version_fn fn_version = g_version;
+  pthread_mutex_unlock(&g_init_mutex);
+
   char *start_error = NULL;
-  SerengetiBroker *handle = g_start(config_json, &start_error);
+  SerengetiBroker *handle = fn_start(config_json, &start_error);
   free(config_json);
   if (handle == NULL) {
     napi_throw_error(env, NULL,
                      start_error != NULL ? start_error
                                          : "failed to start broker");
     if (start_error != NULL) {
-      g_string_free(start_error);
+      fn_string_free(start_error);
     }
     return NULL;
   }
   if (start_error != NULL) {
-    g_string_free(start_error);
+    fn_string_free(start_error);
   }
 
   HandleBox *box = (HandleBox *)malloc(sizeof(HandleBox));
   if (box == NULL) {
-    g_free(handle);
+    pthread_mutex_lock(&g_init_mutex);
+    free_fn free_broker = g_free;
+    pthread_mutex_unlock(&g_init_mutex);
+    free_broker(handle);
     return throw_error(env, "out of memory");
   }
   box->broker = handle;
@@ -191,19 +235,22 @@ static napi_value start_broker(napi_env env, napi_callback_info info) {
   napi_value external;
   if (napi_create_external(env, box, finalize_handle, NULL, &external) !=
       napi_ok) {
-    g_free(handle);
+    pthread_mutex_lock(&g_init_mutex);
+    free_fn free_broker = g_free;
+    pthread_mutex_unlock(&g_init_mutex);
+    free_broker(handle);
     free(box);
     return throw_error(env, "failed to create handle");
   }
 
-  const char *host = g_host(handle);
-  const char *version = g_version();
+  const char *host = fn_host(handle);
+  const char *version = fn_version();
   napi_value result;
   napi_value port_value;
   napi_value host_value;
   napi_value version_value;
   napi_create_object(env, &result);
-  napi_create_uint32(env, (uint32_t)g_port(handle), &port_value);
+  napi_create_uint32(env, (uint32_t)fn_port(handle), &port_value);
   napi_create_string_utf8(env, host != NULL ? host : "", NAPI_AUTO_LENGTH,
                           &host_value);
   napi_create_string_utf8(env, version != NULL ? version : "", NAPI_AUTO_LENGTH,
@@ -241,9 +288,13 @@ static napi_value stop_broker(napi_env env, napi_callback_info info) {
     return NULL;
   }
   if (box->broker != NULL) {
-    int rc = g_stop(box->broker);
+    pthread_mutex_lock(&g_init_mutex);
+    stop_fn fn_stop = g_stop;
+    last_error_fn fn_last_error = g_last_error;
+    pthread_mutex_unlock(&g_init_mutex);
+    int rc = fn_stop(box->broker);
     if (rc != 0) {
-      const char *message = g_last_error(box->broker);
+      const char *message = fn_last_error(box->broker);
       return throw_error(env,
                          message != NULL ? message : "failed to stop broker");
     }
@@ -267,7 +318,10 @@ static napi_value destroy_broker(napi_env env, napi_callback_info info) {
   if (box->broker != NULL) {
     SerengetiBroker *handle = box->broker;
     box->broker = NULL;
-    g_free(handle);
+    pthread_mutex_lock(&g_init_mutex);
+    free_fn fn_free = g_free;
+    pthread_mutex_unlock(&g_init_mutex);
+    fn_free(handle);
   }
   napi_value undefined;
   napi_get_undefined(env, &undefined);
@@ -290,7 +344,10 @@ static napi_value library_version(napi_env env, napi_callback_info info) {
     return throw_error(env, load_error);
   }
   free(library_path);
-  const char *version = g_version();
+  pthread_mutex_lock(&g_init_mutex);
+  version_fn fn_version = g_version;
+  pthread_mutex_unlock(&g_init_mutex);
+  const char *version = fn_version();
   napi_value result;
   napi_create_string_utf8(env, version != NULL ? version : "", NAPI_AUTO_LENGTH,
                           &result);

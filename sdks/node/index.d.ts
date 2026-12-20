@@ -31,7 +31,7 @@ export class SerengetiBroker {
   readonly version: string;
   stop(): void;
   close(): void;
-  [Symbol.dispose]?(): void;
+  [Symbol.dispose](): void;
 }
 
 export function findLibrary(): string;

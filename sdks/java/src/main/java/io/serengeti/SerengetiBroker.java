@@ -223,7 +223,13 @@ public final class SerengetiBroker implements AutoCloseable {
                     case '\n' -> escaped.append("\\n");
                     case '\r' -> escaped.append("\\r");
                     case '\t' -> escaped.append("\\t");
-                    default -> escaped.append(c);
+                    default -> {
+                        if (c < 0x20) {
+                            escaped.append(String.format("\\u%04x", (int) c));
+                        } else {
+                            escaped.append(c);
+                        }
+                    }
                 }
             }
             return escaped.toString();
@@ -268,6 +274,7 @@ public final class SerengetiBroker implements AutoCloseable {
         }
         if (rc != 0) {
             String message = Native.lastError(handle);
+            running = false;
             throw new IllegalStateException(
                 "failed to stop embedded broker: " +
                     (message != null ? message : "unknown error")

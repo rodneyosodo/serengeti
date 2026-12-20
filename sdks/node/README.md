@@ -4,8 +4,12 @@ Embed the Serengeti MQTT 3.1.1 / 5.0 broker inside a Node.js process. The broker
 
 ## Requirements
 
-- Node.js 18+
-- A C compiler (`cc`/`gcc`/`clang`) and Node headers (`node_api.h`) to build the tiny N-API shim
+- Node.js 18+ (Node 24+ is required for `using` declarations; use
+  `try/finally` with `broker.close()` on older releases)
+- A C compiler (`cc`/`gcc`/`clang`) and Node headers (`node_api.h`) to build
+  the tiny N-API shim. The supplied `scripts/build-addon.js` build workflow is
+  supported on Linux and macOS only; on Windows rebuild
+  `native/serengeti_addon.c` with MSVC.
 - The native Serengeti library built once:
 
 ```bash
@@ -15,7 +19,7 @@ cargo build --release -p serengeti-ffi
 # Windows: target/release/serengeti.dll
 ```
 
-The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory), `target/release` / `target/debug` next to the current directory or repository root, or the system loader.
+The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory), `target/release` / `target/debug` next to the current directory or repository root, or the system loader (via `dlopen` when no filesystem candidate matches).
 
 ## Build and add to your project
 
@@ -46,13 +50,24 @@ console.log(`MQTT broker listening on ${broker.address}`); // 127.0.0.1:<port>
 broker.close(); // or broker.stop()
 ```
 
-Using a `using` declaration is also supported on runtimes with
-`Symbol.dispose`:
+Using a `using` declaration requires Node 24+ (which supports both the syntax
+and `Symbol.dispose`):
 
 ```js
 {
-  using broker = new SerengetiBroker({ port: 1883 });
+  using broker = new SerengetiBroker({ port: 1883 }); // Node 24+
   // ...
+}
+```
+
+On Node 18–22 use `try/finally` with `broker.close()`:
+
+```js
+const broker = new SerengetiBroker({ port: 1883 });
+try {
+  // ...
+} finally {
+  broker.close();
 }
 ```
 

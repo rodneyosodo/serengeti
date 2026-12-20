@@ -70,7 +70,7 @@ int main(void) {
 | `buffer_size`              | `524288`      | Socket send/receive buffer size                       |
 | `socket_backlog`           | `1024`        | TCP listen backlog                                    |
 | `max_read_buffer_size`     | `10485760`    | Max client read buffer                                |
-| `max_retained_buffer_size` | `1048576`     | Max retained message size                             |
+| `max_retained_buffer_size` | `1048576`     | Maximum cumulative encoded retained-delivery buffer size              |
 | `max_packet_errors`        | `100`         | Packet errors before disconnect                       |
 | `message_send_timeout`     | `5`           | QoS 1/2 send timeout in seconds                       |
 | `worker_threads`           | `0`           | Tokio worker threads; 0 = half available CPUs (min 1) |

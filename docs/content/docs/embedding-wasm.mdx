@@ -47,10 +47,13 @@ port it is ready once the broker logs `MQTT Broker listening on ...`.
 
 From a host application, configure the Wasmtime/WASI runtime with network
 socket capability (equivalent to `-S inherit-network -S tcp`), pass argv
-`["--host", "127.0.0.1", "--port", "1883", "--storage", "memory"]`, and run the
-component's `_start` entrypoint until the host shuts it down. For an
-OS-assigned port, pass `--port 0` and read the bound port from the broker's
-`MQTT Broker listening on <addr>` log line before connecting clients.
+`["serengeti", "--host", "127.0.0.1", "--port", "1883", "--storage", "memory"]`
+(including the program name as argv[0]), and invoke the component's
+`wasi:cli/run.run` command entrypoint through the host's component-command API
+(for example, Wasmtime's `Command::wasi_cli_run().call_run(...)`) until the host
+shuts it down. For an OS-assigned port, pass `--port 0` and read the bound port
+from the broker's `MQTT Broker listening on <addr>` log line before connecting
+clients.
 
 ## Configuration
 
@@ -60,7 +63,7 @@ for example `wasmtime run --env SERENGETI_LOG_LEVEL=warn ...`):
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--host` | `127.0.0.1` | Bind address |
+| `--host` | `0.0.0.0` | Bind address; pass `--host 127.0.0.1` for loopback-only access |
 | `--port` | `1883` | TCP port; `0` = OS-assigned free port |
 | `--enable-auth` + `--auth-file` | off | Username/password auth + ACLs (mount the file/dir into the runtime, e.g. `--dir .`) |
 | `--storage` | `memory` | Only in-memory retained storage is available on Wasm; `redb` falls back to memory with a warning |

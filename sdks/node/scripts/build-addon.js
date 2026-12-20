@@ -47,7 +47,7 @@ function findCompiler() {
 if (process.platform === "win32") {
   throw new Error(
     "Building the Node addon on Windows is not supported by this script; " +
-      "use a POSIX shell or rebuild native/serengeti_addon.c with MSVC.",
+      "rebuild native/serengeti_addon.c with MSVC or build under Linux/macOS.",
   );
 }
 
@@ -68,6 +68,11 @@ const args = [
 ];
 if (process.platform === "linux") {
   args.push("-ldl");
+} else if (process.platform === "darwin") {
+  args.push("-undefined", "dynamic_lookup");
+}
+if (process.platform !== "win32") {
+  args.push("-pthread");
 }
 execFileSync(compiler, args, { stdio: "inherit" });
 console.log(`built ${path.relative(process.cwd(), output)}`);
