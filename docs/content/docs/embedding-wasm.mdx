@@ -1,0 +1,108 @@
+---
+title: Wasm SDK
+description: Embed the Serengeti broker as a WebAssembly component under Wasmtime
+---
+
+Serengeti also builds for WebAssembly and can be embedded in hosts that provide
+a Wasmtime-compatible component runtime with WASI sockets. This is an
+alternative to the native FFI SDKs when you need portability or sandboxing
+rather than a directly loaded native library.
+
+| | Native FFI SDKs | Wasm component |
+| --- | --- | --- |
+| Loading | `libserengeti.so`/`.dylib`/`.dll` in-process | `serengeti.wasm` under a Wasmtime host/runtime |
+| Sandboxing | OS process permissions | Wasm runtime sandbox + explicit network capability |
+| Storage | memory or Redb (`storage_path`) | in-memory only |
+| Startup | direct library call | runtime instantiation/JIT (AOT caching possible) |
+| Networking | native sockets | WASI sockets supplied by the host |
+
+See [Embedding](/docs/embedding) for the shared broker options and the
+[Wasm SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/wasm/README.md).
+
+## Build
+
+```bash
+rustup target add wasm32-wasip2
+cargo build --release -p serengeti --target wasm32-wasip2
+# -> target/wasm32-wasip2/release/serengeti.wasm (~1.5 MiB)
+```
+
+The `wasm32-wasip1` core-module build also compiles, but the networked broker
+target is `wasm32-wasip2`.
+
+## Run / embed with Wasmtime
+
+The Wasm component is a WASI command that parses the usual Serengeti CLI flags.
+Embedding it means instantiating it in a host with WASI network sockets enabled
+and passing the broker arguments. With the Wasmtime CLI:
+
+```bash
+wasmtime run -S inherit-network -S tcp \
+  target/wasm32-wasip2/release/serengeti.wasm \
+  --host 127.0.0.1 --port 1883 --storage memory
+```
+
+Connect any MQTT 3.1.1 / 5.0 client to `127.0.0.1:1883`. With an explicit fixed
+port it is ready once the broker logs `MQTT Broker listening on ...`.
+
+From a host application, configure the Wasmtime/WASI runtime with network
+socket capability (equivalent to `-S inherit-network -S tcp`), pass argv
+`["serengeti", "--host", "127.0.0.1", "--port", "1883", "--storage", "memory"]`
+(including the program name as argv[0]), and invoke the component's
+`wasi:cli/run.run` command entrypoint through the host's component-command API
+(for example, Wasmtime's `Command::wasi_cli_run().call_run(...)`) until the host
+shuts it down. For an OS-assigned port, pass `--port 0` and read the bound port
+from the broker's `MQTT Broker listening on <addr>` log line before connecting
+clients.
+
+## Configuration
+
+The same CLI flags and `SERENGETI_*` environment variables as the native binary
+work inside the Wasm host (pass environment variables through the host runtime,
+for example `wasmtime run --env SERENGETI_LOG_LEVEL=warn ...`):
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--host` | `0.0.0.0` | Bind address; pass `--host 127.0.0.1` for loopback-only access |
+| `--port` | `1883` | TCP port; `0` = OS-assigned free port |
+| `--enable-auth` + `--auth-file` | off | Username/password auth + ACLs (mount the file/dir into the runtime, e.g. `--dir .`) |
+| `--storage` | `memory` | Only in-memory retained storage is available on Wasm; `redb` falls back to memory with a warning |
+| `--self-test` | off | Verify codec, routing, and storage without opening a socket |
+| `--log-level`, `--max-read-buffer-size`, `--message-send-timeout`, ... | native defaults | Same tuning flags as the native binary |
+
+There is no SIGINT/SIGTERM handling inside the sandbox; stop the guest from the
+host. Client DISCONNECT, keep-alive expiry, and wills work normally while the
+guest runs. See [WebAssembly](/docs/wasm) for implementation details, Wasmer
+status, limitations, and performance notes.
+
+## Verification
+
+```bash
+# In-process self-test, no network capability needed
+wasmtime run target/wasm32-wasip2/release/serengeti.wasm --self-test
+
+# Full smoke test: self-test, live MQTT under Wasmtime, wasip1/wasmer checks
+bash tests/wasm-smoke.sh
+```
+
+## Benchmarks
+
+```bash
+# Compare native Serengeti vs Wasm under Wasmtime
+MESSAGES=20000 ./benchmark/wasm-compare.sh
+
+# All embedded language hosts plus wasm-sdk (when wasmtime + target are installed)
+./benchmark/embedded-compare.sh
+# skip the Wasm row if desired: SKIP_WASM=1 ./benchmark/embedded-compare.sh
+```
+
+`benchmark/embedded-compare.sh` adds a `wasm-sdk` row (Wasm under Wasmtime)
+whenever `wasmtime` and the `wasm32-wasip2` Rust target are available. The
+Docker broker comparison (`benchmark/compose.yaml`) already includes the
+`serengeti-benchmark-serengeti-wasm` service on port 5125.
+
+<Callout>
+  Choose the native FFI SDKs (Python, Node.js, Java, C#, Go, C/C++) for
+  direct in-process embedding and Redb storage; choose Wasm when you need
+  sandboxed/portable execution under a Wasm host runtime.
+</Callout>

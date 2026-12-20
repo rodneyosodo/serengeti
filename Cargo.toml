@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/serengeti-ffi"]
+resolver = "3"
+
 [package]
 name = "serengeti"
 version = "0.7.0"

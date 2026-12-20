@@ -72,6 +72,61 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
+  sdks:
+    name: Embedding SDKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-sdk-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install paho-mqtt
+        run: python3 -m pip install paho-mqtt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build FFI and run all SDK tests
+        run: bash sdks/test.sh
+
+      - name: Embedded benchmark smoke test
+        run: |
+          MESSAGES=1000 RUNS=1 CONNECTIONS=20 RETAINED_MESSAGES=50 \
+            bash benchmark/embedded-compare.sh
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}

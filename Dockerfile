@@ -5,6 +5,7 @@ WORKDIR /app
 RUN apk add --no-cache musl-dev
 
 COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
 COPY src/ ./src/
 COPY benches/ ./benches/
 COPY examples/ ./examples/

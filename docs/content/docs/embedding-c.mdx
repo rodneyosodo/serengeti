@@ -1,0 +1,125 @@
+---
+title: C / C++ SDK
+description: Embed the Serengeti MQTT broker from C and C++ via the C ABI
+---
+
+Use the Serengeti MQTT 3.1.1 / 5.0 broker directly from C or C++ through a
+small stable C ABI. The broker runs on its own runtime thread in your process
+and listens on a local TCP port, with no separate server process.
+
+See [Embedding](/docs/embedding) for the shared configuration reference and the
+[C/C++ SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/c/README.md).
+
+## Requirements
+
+- A C11 or C++ compiler
+- The native Serengeti library built once:
+
+```bash
+cargo build --release -p serengeti-ffi
+# Linux:   target/release/libserengeti.so
+# macOS:   target/release/libserengeti.dylib
+# Windows: target/release/serengeti.dll
+# plus a static archive: target/release/libserengeti.a
+```
+
+The public interface is [`sdks/c/include/serengeti.h`](https://github.com/rodneyosodo/serengeti/blob/main/sdks/c/include/serengeti.h);
+it uses `extern "C"` so C++ can include it directly.
+
+## Compile and link
+
+```bash
+cc -Isdks/c/include my_app.c \
+  -Ltarget/release -lserengeti -Wl,-rpath,"$PWD/target/release" \
+  -o my_app
+```
+
+For static linking, link `target/release/libserengeti.a` (plus any platform
+libraries required by Rust, such as `-lpthread -ldl -lm` on Linux).
+
+## Quickstart
+
+```c
+#include "serengeti.h"
+#include <stdio.h>
+
+int main(void) {
+    char *error = NULL;
+    SerengetiBroker *broker = serengeti_broker_start(
+        "{\"host\":\"127.0.0.1\",\"port\":0}", &error);
+    if (!broker) {
+        fprintf(stderr, "start failed: %s\n", error ? error : "unknown");
+        serengeti_string_free(error);
+        return 1;
+    }
+
+    printf("MQTT broker listening on %s:%u\n",
+           serengeti_broker_host(broker), serengeti_broker_port(broker));
+
+    /* Connect any MQTT 3.1.1/5.0 client to that host and port. */
+
+    if (serengeti_broker_stop(broker) != 0) {
+        fprintf(stderr, "stop failed: %s\n",
+                serengeti_broker_last_error(broker));
+    }
+    serengeti_broker_free(broker);
+    return 0;
+}
+```
+
+## Configuration JSON
+
+`serengeti_broker_start(config_json, &error)` accepts a JSON object; pass
+`NULL` or `""` for defaults (`127.0.0.1`, port `0`, memory storage, no auth).
+All keys are optional and snake_case. See
+[Shared configuration](/docs/embedding#shared-configuration) for the full table:
+`host`, `port`, `auth_file`, `storage_path`, `buffer_size`, `socket_backlog`,
+`max_read_buffer_size`, `max_retained_buffer_size`, `max_packet_errors`,
+`message_send_timeout`, `worker_threads`.
+
+Unknown keys or invalid values return `NULL` and set `error`; release the
+message with `serengeti_string_free(error)`.
+
+## API
+
+```c
+SerengetiBroker *serengeti_broker_start(const char *config_json, char **error_out);
+uint16_t serengeti_broker_port(const SerengetiBroker *broker);
+const char *serengeti_broker_host(const SerengetiBroker *broker);
+const char *serengeti_broker_last_error(const SerengetiBroker *broker);
+int serengeti_broker_stop(SerengetiBroker *broker);
+void serengeti_broker_free(SerengetiBroker *broker);
+void serengeti_string_free(char *string);
+const char *serengeti_version(void);
+```
+
+- `serengeti_broker_start` returns `NULL` on failure; `error_out` receives a
+  heap string when non-NULL.
+- `serengeti_broker_stop` gracefully stops the broker and returns `0` or `-1`
+  (the handle remains valid and must still be freed).
+- `serengeti_broker_free` stops if still running and releases the handle; `NULL`
+  is a no-op.
+- `serengeti_broker_host` and `serengeti_broker_last_error` return pointers
+  owned by the handle and valid until `serengeti_broker_free`.
+- Functions are safe across independent handles; do not race `stop`/`free` on
+  the same handle.
+
+## Example
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror -Isdks/c/include sdks/c/example.c \
+  -Ltarget/release -lserengeti -Wl,-rpath,"$PWD/target/release" \
+  -o /tmp/serengeti-c-example
+/tmp/serengeti-c-example
+```
+
+<Callout>
+  Embedding benchmarks for this SDK run through `./benchmark/embedded-compare.sh`
+  (or `make embedded-bench`). See the main README for results.
+</Callout>
+
+<Callout>
+  For sandboxed or portable hosts, the same broker also ships as a Wasm
+  component for Wasmtime-compatible runtimes with WASI sockets; see the
+  [Wasm SDK guide](/docs/embedding-wasm).
+</Callout>

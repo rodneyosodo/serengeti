@@ -80,11 +80,36 @@ cargo build --release --example loadgen
   bench-rumqttd:5107:bench-rumqttd
 ```
 
-Tunables: `MESSAGES`, `RUNS`, `CONNECTIONS`, `RETAINED_MESSAGES`, `SUBSCRIBE`, `LOADGEN`, `RESULTS_DIR`. Raw output is written to `/tmp/mqtt_compare_results/raw.txt`.
+Tunables: `MESSAGES`, `RUNS`, `CONNECTIONS`, `RETAINED_MESSAGES`, `SUBSCRIBE`, `LOADGEN`, `RESULTS_DIR`. Raw output is written to `/tmp/mqtt_compare_results/raw.txt`. The optional third target field can be a container name (existing Docker brokers) or `pid:<path>` to read RSS from a process pidfile (used for language SDK hosts whose process names are generic, like `node` or `java`).
 
 The `serengeti-benchmark-serengeti-wasm` service (port 5125) runs Serengeti's `wasm32-wasip2` build under Wasmtime. Compose builds it from this checkout with [`Dockerfile.wasm`](./Dockerfile.wasm), so it goes through the same Docker networking as the other brokers. Its memory columns are the `wasmtime` process RSS, which includes the runtime and the module's linear memory. Linear memory only grows, so the retained delta is 0 when an earlier test has already grown the heap enough.
 
-### 4. `benchmark_all_brokers.sh`
+### 4. `embedded-compare.sh`
+
+Benchmarks the Serengeti broker embedded in-process through each language SDK using the same metrics as `compare.sh`. It builds/starts host servers for Python, Node.js, Java, Go, C#, and C/C++ (and the Wasm/Wasmtime component when `wasmtime` and the `wasm32-wasip2` target are installed), then runs `compare.sh` against all of them and prints the table.
+
+**Usage:**
+
+```bash
+./benchmark/embedded-compare.sh
+
+# smaller/faster run or custom ports
+MESSAGES=10000 RUNS=1 CONNECTIONS=200 RETAINED_MESSAGES=1000 \
+  BASE_PORT=5140 ./benchmark/embedded-compare.sh
+```
+
+**Environment knobs:**
+
+- `MESSAGES` (default `50000`), `RUNS` (`3`), `CONNECTIONS` (`1000`), `RETAINED_MESSAGES` (`20000`), `BASE_PORT` (`5140`)
+- `DOTNET` path to the dotnet executable (or `SKIP_CSHARP=1`)
+- `SKIP_WASM=1` to skip the Wasm/Wasmtime row even when available
+- `SERENGETI_EMBEDDED_BENCH_DIR` scratch/log directory (default `/tmp/serengeti-embedded-bench`)
+
+Requirements: the toolchains/SDKs listed in [`../sdks/README.md`](../sdks/README.md) (Python 3, Node.js, JDK 22+, Go with cgo, .NET 8, C compiler); for the Wasm row, `wasmtime` and the `wasm32-wasip2` rustup target (`rustup target add wasm32-wasip2`).
+
+The embedded servers live in [`embedded/`](./embedded): each one starts the broker on `--host/--port` via its language SDK and stays alive until SIGTERM. Because the broker runs on its own Rust runtime thread inside each host process, throughput tracks the native broker while idle RSS includes the host language runtime (C is the smallest baseline; Java/.NET/Node include their runtimes). The Wasm row runs `serengeti.wasm` under `wasmtime` with `-S inherit-network -S tcp`, so its RSS is the Wasmtime process including the guest's linear memory.
+
+### 5. `benchmark_all_brokers.sh`
 
 Runs load tests on all brokers in `compose.yaml` and generates a comparison table.
 
