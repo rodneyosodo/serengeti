@@ -42,11 +42,26 @@ async fn start_broker(max_read_buffer_size: usize) -> (u16, CancellationToken) {
     let run_token = token.clone();
     // Own runtime on a plain thread: Broker::run's future need not be
     // Send, and this also isolates the broker from the test runtime.
+    // SERENGETI_TEST_WORKERS=N (N > 1) runs the broker on a multi-thread
+    // runtime instead, which exercises the code paths that differ by worker
+    // count (for example spawned vs inline CONNECT handshakes).
+    let workers: usize = std::env::var("SERENGETI_TEST_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = if workers > 1 {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .unwrap()
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
         runtime.block_on(async move {
             let _ = broker
                 .run(
@@ -1793,6 +1808,71 @@ async fn rumqttc_v5_interop() {
     token.cancel();
 }
 
+#[tokio::test]
+async fn overlapping_subscriptions_deliver_once_end_to_end() {
+    let (port, token) = start_broker(10 * 1024 * 1024).await;
+    let mut sub = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "ov-sub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    sub.expect_connack().await;
+    let filters = ["ov/#", "ov/+", "ov/x"];
+    let reason_codes = sub
+        .subscribe(
+            1,
+            filters
+                .iter()
+                .map(|filter| SubscriptionRequest {
+                    topic_filter: (*filter).into(),
+                    options: SubscriptionOptions {
+                        qos: QoS::AtMostOnce,
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            None,
+        )
+        .await;
+    assert_eq!(reason_codes, vec![0, 0, 0]);
+
+    let mut publisher = RawClient::connect(
+        port,
+        ConnectArgs {
+            client_id: "ov-pub".into(),
+            clean_start: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    publisher.expect_connack().await;
+    publisher
+        .publish(
+            "ov/x",
+            b"once",
+            QoS::AtMostOnce,
+            false,
+            None,
+            Default::default(),
+        )
+        .await;
+
+    match sub.recv().await {
+        Packet::Publish { topic, payload, .. } => {
+            assert_eq!(topic.as_ref(), "ov/x");
+            assert_eq!(payload.as_ref(), b"once");
+        }
+        other => panic!("expected PUBLISH, got {other:?}"),
+    }
+    sub.expect_silence(400, "overlapping filters must deliver one copy")
+        .await;
+    token.cancel();
+}
+
 // ---------------------------------------------------------------------------
 // BrokerState direct semantics
 // ---------------------------------------------------------------------------
@@ -1989,4 +2069,70 @@ async fn state_offline_queue_and_expiry_prune() {
     );
     assert!(state.prune_expired_session("offline-client"));
     assert_eq!(state.subscription_count("offline-client"), 0);
+}
+
+/// A parked client with keep_alive=0 sends nothing and has no deadline, so
+/// only ownership revalidation can notice that a newer connection took over
+/// its client ID. The stale connection must still be closed promptly, also
+/// when it sits behind more than one revalidation batch of silent clients.
+#[tokio::test]
+async fn takeover_closes_silent_parked_connection() {
+    let (port, token) = start_broker(1_048_576).await;
+
+    async fn connect_silent(port: u16, client_id: &str) -> RawClient {
+        let mut client = RawClient {
+            stream: TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
+            buf: BytesMut::new(),
+            version: ProtocolVersion::Mqtt311,
+        };
+        client
+            .send(&Packet::Connect {
+                protocol_version: ProtocolVersion::Mqtt311,
+                keep_alive: 0,
+                client_id: client_id.to_string(),
+                clean_start: true,
+                username: None,
+                password: None,
+                will: None,
+                properties: ConnectProperties::default(),
+            })
+            .await;
+        client.expect_connack().await;
+        client
+    }
+
+    let mut victim = connect_silent(port, "silent-victim").await;
+    // More silent clients than one revalidation batch (256), parked after
+    // the victim so it is not simply first in line.
+    let mut fillers = Vec::new();
+    for i in 0..300 {
+        fillers.push(connect_silent(port, &format!("silent-filler-{i}")).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let _successor = connect_silent(port, "silent-victim").await;
+
+    // The stale connection is closed (EOF), possibly after a DISCONNECT.
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut chunk = [0u8; 256];
+        loop {
+            match victim.stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "stale parked connection was not closed");
+
+    // Unrelated silent clients stay connected: silence alone cannot tell a
+    // connected client from a closed one, so also require a PINGRESP.
+    let mut filler = fillers.pop().unwrap();
+    filler.expect_silence(200, "filler stays parked").await;
+    filler.send(&Packet::PingReq).await;
+    assert!(
+        matches!(filler.recv().await, Packet::PingResp),
+        "filler must still be connected"
+    );
+    token.cancel();
 }
