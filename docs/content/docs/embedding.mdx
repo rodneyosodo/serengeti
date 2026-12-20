@@ -1,0 +1,275 @@
+---
+title: Embedding
+description: Embed Serengeti in Python, Node.js, Java, C#, Go, and C/C++ applications
+---
+
+Serengeti can run in-process as a library, without launching the standalone
+`serengeti` server or a container. The broker runs on its own runtime thread
+inside the host application and listens on a local MQTT port that your code
+can use with any MQTT 3.1.1 or 5.0 client.
+
+```text
+host application process (Python / Node / Java / C# / Go / C/C++)
+└── Serengeti broker (native library, runtime thread + local MQTT listener)
+    └── MQTT clients connect to broker.host : broker.port
+```
+
+Detailed per-language guides:
+
+- [Python SDK](/docs/embedding-python)
+- [Node.js SDK](/docs/embedding-node)
+- [Java SDK](/docs/embedding-java)
+- [C# / .NET SDK](/docs/embedding-csharp)
+- [Go SDK](/docs/embedding-go)
+- [C / C++ SDK](/docs/embedding-c)
+- [Wasm SDK](/docs/embedding-wasm)
+
+In short, SDKs are provided for the five languages most commonly used with MQTT:
+
+- [Python](#python) ([full guide](/docs/embedding-python))
+- [Node.js / JavaScript](#nodejs) ([full guide](/docs/embedding-node))
+- [Java](#java) ([full guide](/docs/embedding-java))
+- [C# / .NET](#c-net) ([full guide](/docs/embedding-csharp))
+- [Go](#go) ([full guide](/docs/embedding-go))
+- plus a [C ABI header](#c-and-c) for C/C++ and any other FFI-capable language ([full guide](/docs/embedding-c))
+- and a [Wasm component](#webassembly) for Wasmtime-compatible sandboxed hosts ([full guide](/docs/embedding-wasm))
+
+## Build the native library
+
+All language SDKs wrap the same C ABI shared library:
+
+```bash
+cargo build --release -p serengeti-ffi
+# Linux:   target/release/libserengeti.so
+# macOS:   target/release/libserengeti.dylib
+# Windows: target/release/serengeti.dll
+```
+
+The wrappers find the library through `SERENGETI_LIBRARY` (file path or
+directory), or next to the current directory/repository root under
+`target/release` or `target/debug`. The Go SDK links with cgo via
+`CGO_LDFLAGS` (or a system-installed library). The raw C interface is in
+[`sdks/c/include/serengeti.h`](https://github.com/rodneyosodo/serengeti/blob/main/sdks/c/include/serengeti.h),
+and the [SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/README.md)
+has the full API reference.
+
+## Shared configuration
+
+Every SDK accepts the same options (missing fields use defaults):
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `host` | `127.0.0.1` | Bind interface; use `0.0.0.0` to expose on the network |
+| `port` | `0` | TCP port; `0` selects a free OS-assigned port |
+| `auth_file` | none | Auth JSON file path (username/password + ACLs) |
+| `storage_path` | memory | Redb path for persistent retained messages (native only) |
+| `buffer_size` | `524288` | Socket buffer size |
+| `socket_backlog` | `1024` | TCP listen backlog |
+| `max_read_buffer_size` | `10485760` | Maximum client read buffer |
+| `max_retained_buffer_size` | `1048576` | Maximum retained message size |
+| `max_packet_errors` | `100` | Packet errors before disconnect |
+| `message_send_timeout` | `5` | Send timeout in seconds |
+| `worker_threads` | `0` | Runtime worker threads; 0 = half the CPUs available (min 1) |
+
+Port `0` is the default so multiple embedded brokers in the same process do
+not collide; read the actual port from the handle after starting.
+
+## Python
+
+Requires Python 3.9+ (standard library `ctypes` only). Add `sdks/python` to your
+path or install it with `pip install ./sdks/python`.
+
+```python
+from serengeti import SerengetiBroker
+
+with SerengetiBroker() as broker:      # default 127.0.0.1, ephemeral port
+    print(broker.host, broker.port)     # connect paho-mqtt or any client here
+
+# options
+with SerengetiBroker(port=1883, auth_file="./auth.json") as broker:
+    ...
+```
+
+`SerengetiBroker` starts on construction, implements context management, and
+offers `.stop()`, `.close()`, `.host`, `.port`, `.address`, `.running`.
+`find_library()` and `library_version()` are module helpers.
+
+## Node.js
+
+Build the small N-API shim once (no npm dependencies; needs Node headers and a
+C compiler):
+
+```bash
+node sdks/node/scripts/build-addon.js
+```
+
+```js
+const { SerengetiBroker } = require("./sdks/node");
+
+const broker = new SerengetiBroker();   // or { host, port, authFile, storagePath }
+console.log(broker.address);            // 127.0.0.1:<port>
+// connect mqtt.js or any MQTT client to broker.host and broker.port
+broker.close();                         // or broker.stop(); using also works
+```
+
+Options use camelCase (`authFile`, `storagePath`, ...) or snake_case; unknown
+options throw `TypeError`. The SDK exposes `SerengetiBroker.start(...)`,
+`.stop()`, `.close()`, `Symbol.dispose`, `.host`, `.port`, `.address`,
+`.running`, `.version`, plus `findLibrary()` and `libraryVersion()`.
+
+## Java
+
+Requires JDK 22+ for the Foreign Function & Memory API. Run with
+`--enable-native-access=ALL-UNNAMED` on JDKs that warn about restricted native
+methods.
+
+```java
+import io.serengeti.SerengetiBroker;
+
+try (SerengetiBroker broker = SerengetiBroker.start()) {
+    System.out.println(broker.address());
+    // connect Eclipse Paho or any MQTT client to broker.host() / broker.port()
+}
+```
+
+Use the builder for options:
+
+```java
+SerengetiBroker broker = SerengetiBroker.builder()
+    .host("127.0.0.1")
+    .port(0)
+    .authFile("./auth.json")
+    .start();
+```
+
+`SerengetiBroker` implements `AutoCloseable` and also exposes `.stop()`,
+`.host()`, `.port()`, `.address()`, `.running()`, `start(host, port)`,
+`startWithJson(json)`, `findLibrary()`, and `libraryVersion()`.
+
+## C# / .NET
+
+Requires .NET 8. Reference `sdks/csharp/src/Serengeti/Serengeti.csproj`.
+
+```csharp
+using Serengeti;
+
+using var broker = SerengetiBroker.Start();
+Console.WriteLine(broker.Address);
+// connect an MQTT client to broker.Host and broker.Port
+```
+
+```csharp
+using var broker = SerengetiBroker.CreateBuilder()
+    .WithHost("127.0.0.1")
+    .WithPort(0)
+    .WithAuthFile("./auth.json")
+    .WithWorkerThreads(2)
+    .Start();
+```
+
+`SerengetiBroker` implements `IDisposable`; it also offers `.Stop()`,
+`.Host`, `.Port`, `.Address`, `.Running`, `Start(host, port)`,
+`StartWithJson(json)`, `FindLibrary()`, and `LibraryVersion`.
+
+## Go
+
+Requires Go 1.22+ with cgo. Module path:
+`github.com/rodneyosodo/serengeti/sdks/go`.
+
+```go
+package main
+
+import (
+    "fmt"
+    serengeti "github.com/rodneyosodo/serengeti/sdks/go"
+)
+
+func main() {
+    broker, err := serengeti.StartDefault()
+    if err != nil {
+        panic(err)
+    }
+    defer broker.Close()
+    fmt.Println(broker.Address())
+    // connect paho.mqtt.golang or any client to broker.Host(), broker.Port()
+}
+```
+
+Build/test with the library path:
+
+```bash
+cd sdks/go
+CGO_LDFLAGS="-L$PWD/../../target/release -Wl,-rpath,$PWD/../../target/release" go test ./...
+```
+
+Options use `serengeti.Config{Host, Port, AuthFile, StoragePath, ...}`, or
+pass raw JSON with `StartWithJSON`. `Broker` exposes `Host()`, `Port()`,
+`Address()`, `Running()`, `Stop()`, `Close()`; `LibraryVersion()` is
+package-level. `Close()` is idempotent.
+
+## C and C++
+
+```c
+#include "serengeti.h"
+
+char *error = NULL;
+SerengetiBroker *broker = serengeti_broker_start("{\"port\":0}", &error);
+if (!broker) {
+    fprintf(stderr, "%s\n", error);
+    serengeti_string_free(error);
+    return 1;
+}
+printf("MQTT on %s:%u\n", serengeti_broker_host(broker), serengeti_broker_port(broker));
+serengeti_broker_free(broker);
+```
+
+Link with `-L<repo>/target/release -lserengeti` (and an rpath or
+`LD_LIBRARY_PATH` as usual). See
+[`sdks/c/example.c`](https://github.com/rodneyosodo/serengeti/blob/main/sdks/c/example.c).
+
+## Rust
+
+Rust applications can use the library API directly:
+
+```rust
+use serengeti::embedded::{EmbeddedBroker, EmbeddedConfig};
+
+let mut broker = EmbeddedBroker::start(EmbeddedConfig {
+    port: 0,
+    ..Default::default()
+})?;
+println!("MQTT on {}", broker.local_addr());
+// ... use the broker ...
+broker.shutdown()?;
+```
+
+`EmbeddedBroker` owns a runtime thread, reports the bound `local_addr()`,
+supports graceful `shutdown()` (and `Drop`), and accepts `auth_file` and
+`storage_path` in `EmbeddedConfig`. Lower-level embedders can call
+`Broker::bind` and `Broker::serve` with their own listener and runtime.
+
+## WebAssembly
+
+The `wasm32-wasip2` build (`serengeti.wasm`) remains available for sandboxed
+hosts that provide a Wasmtime-compatible component runtime with WASI sockets
+(`wasmtime run -S inherit-network -S tcp`). It is a portable alternative when
+you cannot ship/load a native shared library, but it depends on the Wasm host's
+socket support and only supports in-memory storage. See [WebAssembly](/docs/wasm)
+for details.
+
+## Verification
+
+The repository test script builds the native library and exercises all SDKs
+against real MQTT 3.1.1 QoS 1 pub/sub and retained messages:
+
+```bash
+bash sdks/test.sh
+# or
+make sdk-test
+```
+
+Set `SKIP_CSHARP=1` to skip .NET when its SDK is not installed.
+
+Benchmark all embedded SDKs (throughput, connection rate, idle RSS, retained
+RSS) with `./benchmark/embedded-compare.sh` or `make embedded-bench`; see
+[`benchmark/README.md`](https://github.com/rodneyosodo/serengeti/blob/main/benchmark/README.md).
