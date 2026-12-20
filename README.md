@@ -14,9 +14,20 @@ High-performance MQTT 3.1.1 and 5.0 broker built in Rust.
 
 ## Quick Start
 
+Run from source:
+
 ```bash
 cargo run --release
 ```
+
+Or install the CLI from crates.io once published:
+
+```bash
+cargo install serengeti
+serengeti
+```
+
+Test with Mosquitto clients:
 
 ```bash
 mosquitto_sub -h localhost -t "test/topic" -v
@@ -33,11 +44,44 @@ mosquitto_pub -h localhost -V mqttv5 -t "test/topic" -m "Hello" -q 1
 cargo run --release -- --enable-auth --auth-file example-auth.json --storage redb --port 1883
 ```
 
-Full documentation at [docs](./docs).
+Full documentation at [docs](https://github.com/rodneyosodo/serengeti/tree/main/docs/content/docs).
 
 ## Embedding
 
-Serengeti can be embedded in-process instead of running as a standalone server. It ships a C ABI shared library (`libserengeti.so`, `libserengeti.dylib`, `serengeti.dll`) and SDKs for Python, Node.js, Java, C#, Go, and C/C++:
+Serengeti can be embedded in-process instead of running as a standalone server.
+
+### Rust
+
+Add the crate and embed the broker in-process:
+
+```bash
+cargo add serengeti
+```
+
+```rust
+use serengeti::embedded::EmbeddedBroker;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut broker = EmbeddedBroker::start_default()?; // 127.0.0.1, free port
+    println!("MQTT broker listening on {}", broker.local_addr());
+    // Connect any MQTT 3.1.1/5.0 client to broker.local_addr().
+    broker.shutdown()?;
+    Ok(())
+}
+```
+
+For fixed ports, auth/ACL files, or persistent retained storage, use
+`EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`.
+Run the minimal example with `cargo run --example embed`. See the
+[embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx)
+and `cargo doc --open` for the full Rust API. The same crate ships the
+`serengeti` CLI (`cargo install serengeti`).
+
+### Other languages
+
+Serengeti also ships a C ABI shared library (`libserengeti.so`,
+`libserengeti.dylib`, `serengeti.dll`) and SDKs for Python, Node.js, Java, C#,
+Go, and C/C++:
 
 ```bash
 cargo build --release -p serengeti-ffi
@@ -57,7 +101,7 @@ const broker = new SerengetiBroker();
 broker.close();
 ```
 
-Java 22+, .NET 8, Go 1.22+ (cgo), C/C++, and direct Rust (`EmbeddedBroker`) bindings are included. See [`sdks/README.md`](./sdks/README.md) and the [embedding docs](./docs/content/docs/embedding.mdx) for quickstarts, options, and `bash sdks/test.sh` / `make sdk-test` verification.
+Java 22+, .NET 8, Go 1.22+ (cgo), C/C++, and direct Rust (`EmbeddedBroker`) bindings are included. See [`sdks/README.md`](https://github.com/rodneyosodo/serengeti/blob/main/sdks/README.md) and the [embedding docs](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) for quickstarts, options, and `bash sdks/test.sh` / `make sdk-test` verification.
 
 ## WebAssembly
 
@@ -70,7 +114,7 @@ wasmtime run -S inherit-network -S tcp \
   target/wasm32-wasip2/release/serengeti.wasm --host 127.0.0.1 --port 1883
 ```
 
-Verify any build without network permission with `--self-test`, and run the end-to-end Wasm smoke test (live MQTT traffic under Wasmtime, plus wasip1/Wasmer self-tests when available) with `tests/wasm-smoke.sh`. In-memory storage only on Wasm; see [docs/content/docs/wasm.mdx](./docs/content/docs/wasm.mdx) for Wasmer status, limitations, and benchmarks (`benchmark/wasm-compare.sh`), and the [Wasm SDK guide](./sdks/wasm/README.md) / [embedding docs](./docs/content/docs/embedding-wasm.mdx) for embedding it in a Wasm host.
+Verify any build without network permission with `--self-test`, and run the end-to-end Wasm smoke test (live MQTT traffic under Wasmtime, plus wasip1/Wasmer self-tests when available) with `tests/wasm-smoke.sh`. In-memory storage only on Wasm; see [docs/content/docs/wasm.mdx](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/wasm.mdx) for Wasmer status, limitations, and benchmarks (`benchmark/wasm-compare.sh`), and the [Wasm SDK guide](https://github.com/rodneyosodo/serengeti/blob/main/sdks/wasm/README.md) / [embedding docs](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding-wasm.mdx) for embedding it in a Wasm host.
 
 ## Development
 
@@ -88,7 +132,7 @@ cargo run --example generate-man-page -- man/serengeti.1
 
 ## Benchmarks
 
-Serengeti is benchmarked with [`benchmark/compare.sh`](./benchmark/compare.sh) and the dependency-free MQTT 3.1.1 load generator in [`examples/loadgen.rs`](./examples/loadgen.rs). Every broker runs in a Docker container on the same 16-vCPU AMD Ryzen 7 5700U host, with an in-memory backend and authentication disabled. Throughput is QoS 0 fan-out with 64-byte payloads and 50,000 published messages per run (median of 3 runs). Memory is the broker process `VmRSS`: idle is measured after 1,000 connected clients, and retained memory is the RSS increase after storing 20,000 retained messages. The `KiB/conn` column is the increase in `VmRSS` over the pre-connection baseline divided by the 1,000 connections — not total idle RSS divided by connections — and the retained column is measured against a baseline taken after clearing any `bench/retained/*` messages left by a previous run.
+Serengeti is benchmarked with [`benchmark/compare.sh`](https://github.com/rodneyosodo/serengeti/blob/main/benchmark/compare.sh) and the dependency-free MQTT 3.1.1 load generator in [`examples/loadgen.rs`](https://github.com/rodneyosodo/serengeti/blob/main/examples/loadgen.rs). Every broker runs in a Docker container on the same 16-vCPU AMD Ryzen 7 5700U host, with an in-memory backend and authentication disabled. Throughput is QoS 0 fan-out with 64-byte payloads and 50,000 published messages per run (median of 3 runs). Memory is the broker process `VmRSS`: idle is measured after 1,000 connected clients, and retained memory is the RSS increase after storing 20,000 retained messages. The `KiB/conn` column is the increase in `VmRSS` over the pre-connection baseline divided by the 1,000 connections — not total idle RSS divided by connections — and the retained column is measured against a baseline taken after clearing any `bench/retained/*` messages left by a previous run.
 
 | Broker                     |  1 pub → 10 sub |  4 pub → 10 sub | Connections/s | Idle RSS @ 1k conns | KiB/conn | Retained RSS delta @ 20k |
 | -------------------------- | --------------: | --------------: | ------------: | ------------------: | -------: | -----------------------: |
@@ -130,7 +174,7 @@ The Wasm row is the `wasm32-wasip2` component under Wasmtime and is included aut
 ./benchmark/embedded-compare.sh
 ```
 
-See [`benchmark/README.md`](./benchmark/README.md) for environment knobs.
+See [`benchmark/README.md`](https://github.com/rodneyosodo/serengeti/blob/main/benchmark/README.md) for environment knobs.
 
 What the numbers show:
 
@@ -151,7 +195,7 @@ docker compose -f benchmark/compose.yaml up -d --build
 MESSAGES=50000 ./benchmark/compare.sh
 ```
 
-See [`benchmark/README.md`](./benchmark/README.md) for container targets and tunables.
+See [`benchmark/README.md`](https://github.com/rodneyosodo/serengeti/blob/main/benchmark/README.md) for container targets and tunables.
 
 ## License
 
