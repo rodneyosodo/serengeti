@@ -112,8 +112,65 @@ jobs:
             echo "::notice::CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish"
           fi
 
-      - name: Publish serengeti to crates.io
+      - name: Check whether crate version is already published
+        id: published
         if: steps.token.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read package version from Cargo.toml"
+            exit 1
+          fi
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          http_code="$(curl --silent --show-error --max-time 30 \
+            -A 'serengeti-release-workflow' \
+            -o "$response" -w '%{http_code}' \
+            https://index.crates.io/se/re/serengeti)"
+          case "$http_code" in
+            200)
+              if python3 - "$response" "$version" <<'PY'
+          import json
+          import sys
+          try:
+              with open(sys.argv[1], encoding="utf-8") as fh:
+                  versions = {
+                      json.loads(line)["vers"]
+                      for line in fh
+                      if line.strip()
+                  }
+          except Exception as exc:
+              print(f"failed to parse crates.io index response: {exc}", file=sys.stderr)
+              sys.exit(2)
+          sys.exit(0 if sys.argv[2] in versions else 1)
+          PY
+              then
+                echo "already=true" >> "$GITHUB_OUTPUT"
+                echo "serengeti $version is already published on crates.io; skipping publish"
+              else
+                rc=$?
+                if [ "$rc" -eq 1 ]; then
+                  echo "already=false" >> "$GITHUB_OUTPUT"
+                  echo "serengeti $version is not published yet; publishing"
+                else
+                  exit "$rc"
+                fi
+              fi
+              ;;
+            404)
+              echo "already=false" >> "$GITHUB_OUTPUT"
+              echo "serengeti $version is not published yet (crate not found); publishing"
+              ;;
+            *)
+              echo "::error::crates.io index lookup failed with HTTP $http_code"
+              cat "$response" >&2 || true
+              exit 1
+              ;;
+          esac
+
+      - name: Publish serengeti to crates.io
+        if: steps.token.outputs.available == 'true' && steps.published.outputs.already != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --locked -p serengeti
