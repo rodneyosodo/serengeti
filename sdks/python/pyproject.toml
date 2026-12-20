@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "serengeti"
-version = "0.7.0"
+version = "0.7.1"
 description = "Embed the Serengeti MQTT broker in Python processes"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }

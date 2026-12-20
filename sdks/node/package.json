@@ -1,6 +1,6 @@
 {
   "name": "serengeti",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Embed the Serengeti MQTT broker in Node.js processes",
   "main": "index.js",
   "types": "index.d.ts",
