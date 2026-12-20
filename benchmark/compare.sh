@@ -4,7 +4,7 @@
 # examples/loadgen.rs.
 #
 # Usage:
-#   ./benchmark/compare.sh [name:port[:container] ...]
+#   ./benchmark/compare.sh [name:port[:container|pid:pidfile] ...]
 #
 # Examples:
 #   # Native processes on the host
@@ -17,6 +17,10 @@
 #       bench-serengeti:5100:bench-serengeti \
 #       bench-nanomq:5101:bench-nanomq \
 #       bench-mosquitto:5104:bench-mosquitto
+#
+#   # Processes with a pidfile (used by benchmark/embedded-compare.sh for the
+#   # language embedding SDKs, whose process names may be generic like node/java)
+#   ./benchmark/compare.sh python-sdk:5140:pid:/tmp/python.pid
 #
 # Environment:
 #   LOADGEN      path to the built load generator (default target/release/examples/loadgen)
@@ -82,10 +86,22 @@ rss_native() {
     awk '/VmRSS/{print $2}' "/proc/$pid/status"
 }
 
+rss_pidfile() {
+    local pidfile=$1
+    local pid
+    pid=$(cat "$pidfile" 2>/dev/null) || return 1
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    awk '/VmRSS/{print $2}' "/proc/$pid/status"
+}
+
 rss_for() {
-    local name=$1 container=${2:-}
-    if [[ -n "$container" ]]; then
-        rss_container "$container"
+    local name=$1 target=${2:-}
+    if [[ -n "$target" ]]; then
+        if [[ "$target" == pid:* ]]; then
+            rss_pidfile "${target#pid:}"
+        else
+            rss_container "$target"
+        fi
     else
         rss_native "$name"
     fi
