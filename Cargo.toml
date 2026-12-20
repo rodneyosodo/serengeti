@@ -9,7 +9,24 @@ edition = "2024"
 rust-version = "1.100"
 readme = "README.md"
 license = "Apache-2.0"
-description = "Serengeti is a high-performance, plugin-extensible MQTT broker built in Rust that brings the vast, interconnected ecosystem of the African plains to your messaging infrastructure."
+description = "High-performance, embeddable MQTT 3.1.1 and 5.0 broker built in Rust"
+repository = "https://github.com/rodneyosodo/serengeti"
+homepage = "https://github.com/rodneyosodo/serengeti#readme"
+documentation = "https://docs.rs/serengeti"
+keywords = ["mqtt", "broker", "iot", "messaging", "embedded"]
+categories = ["network-programming", "asynchronous", "embedded"]
+include = [
+  "/src/**",
+  "/benches/**",
+  "/examples/**",
+  "/tests/mqtt5.rs",
+  "/README.md",
+  "/LICENSE",
+  "/example-auth.json",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 async-trait = "0.1.92"

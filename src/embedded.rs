@@ -104,6 +104,15 @@ pub struct EmbeddedBroker {
 }
 
 impl EmbeddedBroker {
+    /// Start a broker with defaults: loopback `127.0.0.1`, an OS-assigned free
+    /// port, in-memory retained storage, and authentication disabled.
+    ///
+    /// Read the actual endpoint from [`local_addr`](EmbeddedBroker::local_addr)
+    /// (or [`port`](EmbeddedBroker::port)).
+    pub fn start_default() -> Result<Self, EmbeddedError> {
+        Self::start(EmbeddedConfig::default())
+    }
+
     /// Build the broker state, bind the listener, and start serving on a
     /// background runtime thread. Returns once the listener is accepting.
     pub fn start(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
@@ -303,6 +312,15 @@ mod tests {
         let addr = bound.local_addr();
         assert_ne!(addr.port(), 0);
         assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+    }
+
+    #[test]
+    fn embedded_broker_starts_with_defaults() {
+        let mut broker = EmbeddedBroker::start_default().unwrap();
+        assert_eq!(broker.host(), "127.0.0.1");
+        assert_ne!(broker.port(), 0);
+        assert_eq!(broker.local_addr().ip().to_string(), "127.0.0.1");
+        broker.shutdown().unwrap();
     }
 
     #[tokio::test]
