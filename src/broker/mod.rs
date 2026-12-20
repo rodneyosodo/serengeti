@@ -1,16 +1,30 @@
+//! Broker core: listener binding, accept/serve lifecycle, routing, sessions,
+//! shared state and the topic trie.
+//!
+//! Most embedders should use [`crate::embedded::EmbeddedBroker`], which wraps
+//! [`Broker`] with a dedicated runtime thread. Use [`Broker::bind`] and
+//! [`Broker::serve`] directly when you want to own the Tokio runtime or
+//! listener lifecycle.
+
 use crate::auth::AuthManager;
 use crate::storage::RetainedStorage;
 use parking::{Incoming, IncomingQueue, ParkingLot};
 
+/// Internal connection parking loop and queue.
 pub mod parking;
+/// Message routing and per-subscription delivery adjustment.
 pub mod router;
 mod session;
+/// Broker state: subscriptions, retained storage, sessions and client registry.
 pub mod state;
+/// Topic trie for wildcard subscription matching.
 pub mod trie;
 
+/// An individual MQTT client connection session.
 pub use session::Session;
 #[cfg(target_family = "wasm")]
 pub(crate) use session::SessionStream;
+/// Thread-safe shared broker state.
 pub use state::BrokerState;
 
 #[cfg(not(target_family = "wasm"))]
@@ -22,6 +36,35 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info};
 
+/// MQTT broker coordinator.
+///
+/// A `Broker` can be cloned cheaply; clones share state and authentication.
+/// Use [`Broker::run`] to bind and serve with a shutdown token, or
+/// [`Broker::bind`] + [`Broker::serve`] when you need the bound port before
+/// serving.
+///
+/// ```no_run
+/// use serengeti::broker::Broker;
+/// use tokio_util::sync::CancellationToken;
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let broker = Broker::new();
+/// let shutdown = CancellationToken::new();
+/// broker
+///     .run(
+///         "127.0.0.1:1883",
+///         524_288,   // socket buffer size
+///         1024,      // listen backlog
+///         10_485_760, // max read buffer
+///         1_048_576, // max retained-delivery buffer
+///         100,       // max packet errors
+///         5,         // send timeout (seconds)
+///         shutdown,
+///     )
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Broker {
     state: BrokerState,
@@ -48,6 +91,7 @@ impl BoundBroker {
 }
 
 impl Broker {
+    /// Create a broker with in-memory retained storage and authentication disabled.
     pub fn new() -> Self {
         Self {
             state: BrokerState::new(),
@@ -55,6 +99,7 @@ impl Broker {
         }
     }
 
+    /// Create a broker using the supplied retained-message storage backend.
     pub fn with_storage(storage: Arc<dyn RetainedStorage + Send + Sync>) -> Self {
         Self {
             state: BrokerState::with_storage(storage),
@@ -62,6 +107,7 @@ impl Broker {
         }
     }
 
+    /// Create a broker with authentication/ACLs and a retained-storage backend.
     pub fn with_auth_and_storage(
         auth_manager: AuthManager,
         storage: Arc<dyn RetainedStorage + Send + Sync>,
@@ -119,6 +165,10 @@ impl Broker {
         })
     }
 
+    /// Bind `addr` and serve MQTT clients until `shutdown_token` is cancelled.
+    ///
+    /// This is the high-level async entry point for custom runtimes; see
+    /// [`Broker::bind`] + [`Broker::serve`] for two-phase startup.
     #[allow(clippy::too_many_arguments)]
     pub async fn run(
         &self,
@@ -144,6 +194,10 @@ impl Broker {
         .await
     }
 
+    /// Accept and serve MQTT sessions on an already-bound listener until
+    /// `shutdown_token` is cancelled, then wait for active sessions to finish.
+    ///
+    /// Returns once the listener stops and all tracked session tasks complete.
     #[allow(clippy::too_many_arguments)]
     pub async fn serve(
         &self,

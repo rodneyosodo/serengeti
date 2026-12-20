@@ -1,26 +1,34 @@
+//! MQTT protocol wire types, QoS, subscription options, messages and reason codes.
+
 use crate::error::MqttError;
 use crate::protocol::properties::PublishProperties;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// MQTT client identifier (a UTF-8 string).
 pub type ClientId = String;
+/// MQTT topic name or filter (a UTF-8 string).
 pub type Topic = String;
 
 /// MQTT protocol version negotiated by the CONNECT Protocol Level
 /// byte (spec 3.1.2.2): 4 = MQTT 3.1.1, 5 = MQTT 5.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProtocolVersion {
+    /// MQTT 3.1.1 (protocol level 4).
     #[default]
     Mqtt311 = 4,
+    /// MQTT 5.0 (protocol level 5).
     Mqtt5 = 5,
 }
 
 impl ProtocolVersion {
+    /// Wire protocol level byte (4 or 5).
     pub fn level(self) -> u8 {
         self as u8
     }
 
+    /// Parse a protocol level byte from CONNECT.
     pub fn from_level(level: u8) -> Option<Self> {
         match level {
             4 => Some(Self::Mqtt311),
@@ -29,6 +37,7 @@ impl ProtocolVersion {
         }
     }
 
+    /// Whether this is MQTT 5.0.
     pub fn is_v5(self) -> bool {
         matches!(self, Self::Mqtt5)
     }
@@ -38,6 +47,7 @@ impl ProtocolVersion {
 /// section 2.4). CONNACK/SUBACK/UNSUBACK/PUBACK-family packets reuse
 /// the same numeric space per packet type.
 pub mod reason_code {
+    /// Success / normal disconnection / granted QoS 0 (0x00).
     pub const SUCCESS: u8 = 0x00;
     pub const NORMAL_DISCONNECTION: u8 = 0x00;
     pub const GRANTED_QOS_0: u8 = 0x00;
@@ -82,12 +92,16 @@ pub mod reason_code {
     pub const UNSPECIFIED: u8 = 0x80;
 }
 
+/// MQTT Quality of Service level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum QoS {
+    /// Fire and forget (QoS 0).
     #[default]
     AtMostOnce = 0,
+    /// Acknowledged delivery with possible duplicates (QoS 1).
     AtLeastOnce = 1,
+    /// Four-part handshake for exactly-once delivery (QoS 2).
     ExactlyOnce = 2,
 }
 
@@ -148,9 +162,13 @@ impl TryFrom<u8> for RetainHandling {
 /// (which carry only a Maximum QoS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionOptions {
+    /// Maximum QoS granted for matching publishes.
     pub qos: QoS,
+    /// MQTT 5.0 No Local: do not deliver messages published by this client.
     pub no_local: bool,
+    /// MQTT 5.0 Retain As Published: preserve the incoming RETAIN flag.
     pub retain_as_published: bool,
+    /// MQTT 5.0 Retain Handling option.
     pub retain_handling: RetainHandling,
     /// Subscription Identifier from the SUBSCRIBE Properties
     /// (3.8.2.1.2), attached to every filter of that SUBSCRIBE packet
@@ -217,11 +235,16 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// A routed or retained MQTT application message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
+    /// Topic the message was published to.
     pub topic: Arc<str>,
+    /// Application payload bytes.
     pub payload: Bytes,
+    /// Publish QoS level.
     pub qos: QoS,
+    /// Whether this is a retained message.
     pub retain: bool,
     /// Application-message properties (MQTT 5.0 PUBLISH properties):
     /// payload format, message expiry, content type, response topic,
@@ -237,6 +260,7 @@ pub struct Message {
 }
 
 impl Message {
+    /// Construct a message with no MQTT 5.0 properties.
     pub fn new(topic: Arc<str>, payload: Bytes, qos: QoS, retain: bool) -> Self {
         Self {
             topic,

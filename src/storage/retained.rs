@@ -1,3 +1,5 @@
+//! In-memory retained-message storage.
+
 use crate::error::MqttError;
 use crate::protocol::properties::PublishProperties;
 use crate::protocol::types::{Message, QoS};
@@ -49,12 +51,19 @@ impl RetainedEntry {
     }
 }
 
+/// Lock-free, in-memory retained-message store.
+///
+/// Retained messages do not survive a broker restart. Use [`RedbStorage`] for
+/// persistence on native targets.
+///
+/// [`RedbStorage`]: crate::storage::RedbStorage
 pub struct RetainedMemoryStorage {
     // Lock-free concurrent hashmap for fast concurrent reads.
     storage: Arc<LockFreeHashMap<Arc<str>, RetainedEntry>>,
 }
 
 impl RetainedMemoryStorage {
+    /// Create an empty in-memory retained-message store.
     pub fn new() -> Self {
         Self {
             storage: Arc::new(LockFreeHashMap::new()),

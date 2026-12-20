@@ -1,3 +1,5 @@
+//! Message routing and per-subscription delivery adjustment.
+
 use crate::broker::state::{BrokerState, DeliveryTarget};
 use crate::broker::trie::SubscriberId;
 use crate::protocol::types::{Message, now_ms};
@@ -6,6 +8,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{trace, warn};
 
+/// Routes published messages to matching subscriptions with QoS adjustment,
+/// retain-as-published handling and bounded concurrent slow-consumer waits.
 pub struct Router {
     message_send_timeout: u64,
 }
@@ -63,6 +67,8 @@ fn adjusted_for(
 }
 
 impl Router {
+    /// Create a router whose slow-subscriber waits are bounded by
+    /// `message_send_timeout` seconds.
     pub fn new(message_send_timeout: u64) -> Self {
         Self {
             message_send_timeout,

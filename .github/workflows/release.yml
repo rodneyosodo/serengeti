@@ -75,6 +75,9 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
+      - name: Run documentation tests
+        run: cargo test --doc --workspace --locked
+
   crate:
     name: Publish crate
     needs: verify

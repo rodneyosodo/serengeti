@@ -1,3 +1,5 @@
+//! Persistent Redb-backed retained-message storage (native targets only).
+
 use crate::error::MqttError;
 use crate::protocol::types::{Message, QoS};
 use crate::storage::RetainedStorage;
@@ -134,11 +136,17 @@ fn decode_stored(bytes: &[u8]) -> Result<Arc<Message>, MqttError> {
     Ok(legacy.into())
 }
 
+/// Redb-backed retained-message store.
+///
+/// Opens or creates the database file at construction and serializes writes
+/// through a Tokio mutex while running blocking Redb transactions on the
+/// blocking pool.
 pub struct RedbStorage {
     db: Arc<TokioMutex<Database>>,
 }
 
 impl RedbStorage {
+    /// Open or create a Redb database at `path`.
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, MqttError> {
         let path_ref = path.as_ref();
         info!("Initializing Redb at {:?}", path_ref);

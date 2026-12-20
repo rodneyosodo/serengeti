@@ -1,3 +1,11 @@
+//! MQTT 3.1.1 and 5.0 packet decoding/encoding and topic validation.
+//!
+//! [`Packet`] represents every MQTT control packet. [`Packet::decode`] /
+//! [`Packet::decode_with_version`] parse one frame from a [`BytesMut`] (returning
+//! `Ok(None)` when more bytes are needed) and [`Packet::encode`] writes a frame
+//! into a buffer. Topic-name and topic-filter validators enforce the MQTT
+//! wildcard/level rules.
+
 use crate::{
     error::MqttError,
     protocol::{
@@ -17,10 +25,15 @@ use tracing::debug;
 /// Properties (3.1.3.2). For 3.1.1 clients `properties` is default.
 #[derive(Debug, Clone, Default)]
 pub struct WillMessage {
+    /// Will topic (UTF-8 bytes).
     pub topic: Bytes,
+    /// Will payload.
     pub message: Bytes,
+    /// Will QoS.
     pub qos: QoS,
+    /// Will retain flag.
     pub retain: bool,
+    /// MQTT 5.0 Will Properties (default/empty for MQTT 3.1.1).
     pub properties: WillProperties,
 }
 
@@ -29,11 +42,14 @@ pub struct WillMessage {
 /// (3.8.3.1) is decoded into `options`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionRequest {
+    /// Topic filter to subscribe to (may include `+`/`#` or `$share/<group>/`).
     pub topic_filter: String,
+    /// Requested QoS and MQTT 5.0 subscription options.
     pub options: SubscriptionOptions,
 }
 
 impl SubscriptionRequest {
+    /// Create a subscription request for `topic_filter` at `qos`.
     pub fn new(topic_filter: impl Into<String>, qos: QoS) -> Self {
         Self {
             topic_filter: topic_filter.into(),
@@ -45,8 +61,10 @@ impl SubscriptionRequest {
     }
 }
 
+/// Any MQTT 3.1.1 or 5.0 control packet with its decoded fields.
 #[derive(Debug, Clone)]
 pub enum Packet {
+    /// CONNECT (client request to open a session).
     Connect {
         protocol_version: ProtocolVersion,
         keep_alive: u16,
@@ -174,6 +192,7 @@ impl Packet {
         }
     }
 
+    /// Convenience constructor for a PUBACK with reason code 0 and no properties.
     pub fn puback(packet_id: u16) -> Self {
         Self::PubAck {
             packet_id,
@@ -182,6 +201,7 @@ impl Packet {
         }
     }
 
+    /// Convenience constructor for a PUBREC with reason code 0 and no properties.
     pub fn pubrec(packet_id: u16) -> Self {
         Self::PubRec {
             packet_id,
@@ -190,6 +210,7 @@ impl Packet {
         }
     }
 
+    /// Convenience constructor for a PUBREL with reason code 0 and no properties.
     pub fn pubrel(packet_id: u16) -> Self {
         Self::PubRel {
             packet_id,
@@ -198,6 +219,7 @@ impl Packet {
         }
     }
 
+    /// Convenience constructor for a PUBCOMP with reason code 0 and no properties.
     pub fn pubcomp(packet_id: u16) -> Self {
         Self::PubComp {
             packet_id,
@@ -206,6 +228,7 @@ impl Packet {
         }
     }
 
+    /// Convenience constructor for a normal DISCONNECT (reason code 0).
     pub fn disconnect(protocol_version: ProtocolVersion) -> Self {
         Self::Disconnect {
             reason_code: 0,
@@ -214,14 +237,17 @@ impl Packet {
         }
     }
 
-    /// Decode one frame from `buf`, using the negotiated
-    /// `protocol_version` for non-CONNECT packets (CONNECT always
-    /// self-describes via its Protocol Level byte). `None` means
-    /// MQTT 3.1.1, matching the pre-5.0 behaviour of this API.
+    /// Decode one frame from `buf`, treating non-CONNECT packets as MQTT 3.1.1.
+    ///
+    /// Returns `Ok(None)` when `buf` does not yet contain a complete packet.
     pub fn decode(buf: &mut BytesMut) -> Result<Option<Self>, MqttError> {
         Self::decode_with_version(buf, None)
     }
 
+    /// Decode one frame using the negotiated protocol version for packets that
+    /// do not carry a version byte (everything except CONNECT).
+    ///
+    /// `None` means MQTT 3.1.1. Returns `Ok(None)` when more data is needed.
     pub fn decode_with_version(
         buf: &mut BytesMut,
         negotiated: Option<ProtocolVersion>,
@@ -708,6 +734,8 @@ pub fn validate_topic_name(topic: &str) -> Result<(), MqttError> {
     Ok(())
 }
 
+/// Validate an MQTT topic name given as raw bytes: 1-32767 bytes and no
+/// wildcard or empty-level characters.
 pub fn validate_topic_name_bytes(topic: &[u8]) -> Result<(), MqttError> {
     if topic.is_empty() || topic.len() > 32767 {
         return Err(MqttError::MalformedPacket);

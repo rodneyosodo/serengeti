@@ -1,3 +1,6 @@
+//! Shared broker state: subscriptions, client registry, retained messages,
+//! session state, offline queues and shared-subscription routing.
+
 use crate::broker::trie::{SubscriberId, TopicTrie};
 use crate::protocol::types::{ClientId, Message, QoS, SubscriptionOptions, Topic, now_ms};
 use crate::storage::RetainedStorage;
@@ -39,11 +42,19 @@ fn split_shared_filter_ref(filter: &str) -> Option<(&str, &str)> {
 /// the client is connected, plus the subscription options that
 /// govern this delivery (adjusted QoS, retain handling, identifiers).
 #[derive(Clone)]
+/// One resolved delivery recipient for a publish: the live sender if
+/// the client is connected, plus the subscription options that
+/// govern this delivery (adjusted QoS, retain handling, identifiers).
 pub struct DeliveryTarget {
+    /// Subscriber client id.
     pub client_id: SubscriberId,
+    /// Live outbound queue, or `None` for an offline persistent session.
     pub sender: Option<mpsc::Sender<Arc<Message>>>,
+    /// Subscription options that affect delivery.
     pub options: SubscriptionOptions,
+    /// Subscription identifiers attached to the delivered publish.
     pub subscription_identifiers: Vec<u32>,
+    /// Shared subscription group name, if any.
     pub shared_group: Option<String>,
 }
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,14 +76,20 @@ fn rw_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[derive(Clone)]
 #[allow(dead_code)]
+/// A QoS 1/2 message awaiting acknowledgement or redelivery.
 pub struct InFlightMessage {
+    /// The stored message.
     pub message: Arc<Message>,
+    /// QoS under which it was sent.
     pub qos: QoS,
 }
 
+/// Persistent MQTT session state (subscriptions live separately in the trie).
 #[derive(Clone)]
 pub struct SessionState {
+    /// Whether the session was created with Clean Session/Clean Start.
     pub clean_session: bool,
+    /// Unacknowledged outbound QoS 1/2 messages by packet id.
     pub in_flight_messages: StdHashMap<u16, InFlightMessage>,
     /// QoS 1/2 messages published while a persistent session was
     /// offline, in publish order, delivered on reconnect.
@@ -97,11 +114,13 @@ impl Default for SessionState {
 }
 
 impl SessionState {
+    /// Whether the session expiry deadline has passed at `now_ms`.
     pub fn is_expired_at(&self, now_ms: u64) -> bool {
         self.expires_at_ms > 0 && now_ms >= self.expires_at_ms
     }
 }
 
+/// Thread-safe broker state shared by all sessions.
 #[derive(Clone)]
 pub struct BrokerState {
     // A std RwLock (not Tokio's): every critical section here is purely
@@ -156,10 +175,12 @@ pub struct BrokerState {
 }
 
 impl BrokerState {
+    /// Create state with an in-memory retained-message store.
     pub fn new() -> Self {
         Self::with_storage(Arc::new(crate::storage::RetainedMemoryStorage::new()))
     }
 
+    /// Create state using a custom retained-message storage backend.
     pub fn with_storage(storage: Arc<dyn RetainedStorage + Send + Sync>) -> Self {
         Self {
             subscriptions: Arc::new(RwLock::new(TopicTrie::new())),

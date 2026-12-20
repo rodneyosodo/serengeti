@@ -255,6 +255,15 @@ listener and runtime. API documentation is published on
 [docs.rs](https://docs.rs/serengeti), and the same crate provides the CLI via
 `cargo install serengeti`.
 
+Bundled examples (from a repository checkout):
+
+```bash
+cargo run --example embed            # start/stop an embedded broker
+cargo run --example embed_pubsub     # publish/subscribe with rumqttc
+cargo run --example embed_config     # auth file + Redb retained storage
+cargo run --example custom_listener  # Broker::bind / Broker::serve
+```
+
 ## WebAssembly
 
 The `wasm32-wasip2` build (`serengeti.wasm`) remains available for sandboxed

@@ -1,3 +1,9 @@
+//! Topic matching and wildcard helpers.
+//!
+//! Serengeti treats topics as `/`-separated levels; `+` matches one level and
+//! `#` matches the remaining levels (including zero). Topics starting with `$`
+//! are not matched by wildcard-first filters.
+
 /// Whether a topic filter contains wildcards (`+` or `#`). Filters
 /// without wildcards can be resolved by exact key lookup instead of a
 /// scan over every retained message / ACL rule.

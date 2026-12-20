@@ -1,6 +1,13 @@
+//! Command-line configuration model for the `serengeti` binary.
+//!
+//! [`Config`] uses the `conf` derive crate to parse CLI flags and
+//! `SERENGETI_*` environment variables. Embedded SDKs should use
+//! [`crate::embedded::EmbeddedConfig`] instead.
+
 use conf::Conf;
 use tracing::Level;
 
+/// CLI and environment configuration for the Serengeti broker server.
 #[derive(Conf, Debug)]
 #[conf(
     env_prefix = "SERENGETI_",
@@ -104,6 +111,7 @@ pub struct Config {
 }
 
 impl Config {
+    /// Convert the configured log level string to a [`tracing::Level`].
     pub fn log_level(&self) -> Level {
         match self.log_level.to_lowercase().as_str() {
             "trace" => Level::TRACE,

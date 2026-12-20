@@ -70,7 +70,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For fixed ports, auth/ACL files, or persistent retained storage, use `EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`. Run the minimal example with `cargo run --example embed`. See the [embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) and `cargo doc --open` for the full Rust API. The same crate ships the `serengeti` CLI (`cargo install serengeti`).
+For fixed ports, auth/ACL files, or persistent retained storage, use `EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`. See the [embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) and [docs.rs](https://docs.rs/serengeti) for the full Rust API. The same crate ships the `serengeti` CLI (`cargo install serengeti`).
+
+Bundled examples:
+
+```bash
+cargo run --example embed            # start/stop an embedded broker
+cargo run --example embed_pubsub     # publish/subscribe with rumqttc
+cargo run --example embed_config     # auth file + Redb retained storage
+cargo run --example custom_listener  # Broker::bind / Broker::serve
+```
 
 ### Other languages
 

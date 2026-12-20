@@ -87,6 +87,11 @@ pub(crate) type DefaultStream = TcpStream;
 #[cfg(target_family = "wasm")]
 pub(crate) type DefaultStream = crate::wasm_stream::WasiTcpStream;
 
+/// State machine for one MQTT client connection.
+///
+/// Sessions are created internally by the broker for each accepted socket;
+/// they handle the CONNECT handshake, packet processing, QoS state, keepalive,
+/// will delivery and subscription bookkeeping.
 pub struct Session<S = DefaultStream> {
     client_id: Option<ClientId>,
     state: BrokerState,
