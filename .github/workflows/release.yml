@@ -215,7 +215,10 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
-      - name: Stage binary
+      - name: Build C SDK library
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p serengeti-ffi
+
+      - name: Stage binary and C SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -224,6 +227,30 @@ jobs:
           if [[ "$target" == *windows* ]]; then ext=".exe"; fi
           mkdir -p dist
           cp "target/${target}/release/serengeti${ext}" "dist/serengeti-${target}${ext}"
+
+          cdir="dist/serengeti-${target}-c"
+          mkdir -p "$cdir/include" "$cdir/lib"
+          cp sdks/c/include/serengeti.h "$cdir/include/serengeti.h"
+          if [[ "$target" == *windows* ]]; then
+            for file in \
+              "target/${target}/release/serengeti.dll" \
+              "target/${target}/release/serengeti.dll.lib" \
+              "target/${target}/release/serengeti.lib"; do
+              if [[ -f "$file" ]]; then
+                cp "$file" "$cdir/lib/"
+              fi
+            done
+            if [[ ! -f "$cdir/lib/serengeti.dll" ]]; then
+              echo "::error::serengeti.dll was not built for ${target}" >&2
+              exit 1
+            fi
+          else
+            for file in libserengeti.so libserengeti.dylib libserengeti.a; do
+              if [[ -f "target/${target}/release/${file}" ]]; then
+                cp "target/${target}/release/${file}" "$cdir/lib/${file}"
+              fi
+            done
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -280,6 +307,27 @@ jobs:
             if [[ "$target" == *windows* ]]; then ext=".exe"; fi
             install -Dm755 "binaries/serengeti-${target}${ext}" "$stage/serengeti${ext}"
             install -Dm644 LICENSE README.md example-auth.json "$stage/"
+            install -d "$stage/include" "$stage/lib/pkgconfig" "$stage/lib/cmake/serengeti"
+            cp -R "binaries/serengeti-${target}-c/include/." "$stage/include/"
+            cp -R "binaries/serengeti-${target}-c/lib/." "$stage/lib/"
+            case "$target" in
+              *windows*) private_libs="" ;;
+              *apple*) private_libs="-lpthread -lm" ;;
+              *) private_libs="-ldl -lpthread -lm" ;;
+            esac
+            sed -e 's|@PREFIX@|${pcfiledir}/../..|g' \
+              -e 's|@LIBDIR@|${prefix}/lib|g' \
+              -e 's|@INCLUDEDIR@|${prefix}/include|g' \
+              -e "s|@VERSION@|${version}|g" \
+              -e "s|@PRIVATE_LIBS@|${private_libs}|g" \
+              sdks/c/serengeti.pc.in > "$stage/lib/pkgconfig/serengeti.pc"
+            sed -e "s|@VERSION@|${version}|g" \
+              sdks/c/cmake/serengetiConfig.cmake.in \
+              > "$stage/lib/cmake/serengeti/serengetiConfig.cmake"
+            sed -e "s|@VERSION@|${version}|g" \
+              sdks/c/cmake/serengetiConfigVersion.cmake.in \
+              > "$stage/lib/cmake/serengeti/serengetiConfigVersion.cmake"
+            install -m 644 sdks/c/README.md "$stage/C-SDK.md"
             cargo run --locked --example generate-completions -- "$stage/completions"
             if [[ "$target" == *windows* ]]; then
               archive="${name}.zip"
@@ -515,6 +563,19 @@ jobs:
           Archives include shell completions (bash, elvish, fish, powershell, zsh) in
           \`completions/\`; Unix archives also include \`man/serengeti.1\`.
           The Docker image remains Linux-only (amd64 and arm64).
+
+          ## C / C++ SDK
+
+          Each archive also contains the Serengeti C ABI library:
+
+          - \`include/serengeti.h\` — public header (C11 and C++)
+          - \`lib/libserengeti.so\` / \`libserengeti.dylib\` / \`libserengeti.a\` (or
+            \`serengeti.dll\` + import/static libraries on Windows)
+          - \`lib/pkgconfig/serengeti.pc\` — use with
+            \`PKG_CONFIG_PATH=$PWD/lib/pkgconfig pkg-config --cflags --libs serengeti\`
+          - \`lib/cmake/serengeti/\` — use with \`-DCMAKE_PREFIX_PATH=$PWD\` and
+            \`find_package(serengeti CONFIG REQUIRED)\` / target \`serengeti::serengeti\`
+          - \`C-SDK.md\` — C SDK usage guide
 
           Configuration is read from \`SERENGETI_*\` environment variables or CLI flags
           (see \`README.md\`). For example, to enable authentication and Redb persistence:

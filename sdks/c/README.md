@@ -17,6 +17,56 @@ cargo build --release -p serengeti-ffi
 
 Public interface: [`include/serengeti.h`](./include/serengeti.h). The header uses `extern "C"` so it can be included directly from C++.
 
+## Install
+
+### From a GitHub release archive
+
+Each platform release archive contains an installable C SDK prefix:
+
+```text
+include/serengeti.h
+lib/libserengeti.so / libserengeti.dylib / libserengeti.a
+lib/pkgconfig/serengeti.pc
+lib/cmake/serengeti/serengetiConfig.cmake
+lib/cmake/serengeti/serengetiConfigVersion.cmake
+C-SDK.md
+```
+
+Extract the archive and use it with `pkg-config`:
+
+```bash
+tar -xzf serengeti-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd serengeti-<version>-x86_64-unknown-linux-gnu
+export PKG_CONFIG_PATH="$PWD/lib/pkgconfig"
+cc my_app.c $(pkg-config --cflags --libs serengeti) \
+  -Wl,-rpath,"$PWD/lib" -o my_app
+```
+
+Or with CMake:
+
+```cmake
+find_package(serengeti CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE serengeti::serengeti)
+```
+
+Configure with `cmake -DCMAKE_PREFIX_PATH=/path/to/extracted/serengeti-prefix ..`.
+
+### From source
+
+```bash
+make -C sdks/c install PREFIX=/usr/local
+```
+
+This builds `serengeti-ffi`, installs the header, shared/static library,
+pkg-config file and CMake package config under `PREFIX` (`DESTDIR` is
+supported for staging). After installing into a system prefix:
+
+```bash
+cc my_app.c $(pkg-config --cflags --libs serengeti) -o my_app
+```
+
+`make -C sdks/c uninstall PREFIX=/usr/local` removes the installed files.
+
 ## Compile and link
 
 ```bash
@@ -24,6 +74,10 @@ cc -Isdks/c/include my_app.c \
   -Ltarget/release -lserengeti -Wl,-rpath,"$PWD/target/release" \
   -o my_app
 ```
+
+You can install the C SDK from source with `make -C sdks/c install PREFIX=/usr/local`
+(which also installs pkg-config and CMake package files). For release archives and
+package-manager usage, see [`sdks/c/README.md`](https://github.com/rodneyosodo/serengeti/blob/main/sdks/c/README.md).
 
 For static linking, link `target/release/libserengeti.a` (plus any platform libraries required by Rust, such as `-lpthread -ldl -lm` on Linux).
 
@@ -97,6 +151,10 @@ const char *serengeti_version(void);
 - Functions are safe across independent handles; do not race `stop`/`free` on the same handle.
 
 ## Example
+
+`make -C sdks/c test` builds the library and runs both the minimal example and an
+end-to-end MQTT 3.1.1 QoS 1 pub/sub test against the embedded broker. To compile
+just the example directly:
 
 ```bash
 cc -std=c11 -Wall -Wextra -Werror -Isdks/c/include sdks/c/example.c \
