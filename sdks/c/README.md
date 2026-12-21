@@ -73,14 +73,18 @@ cc my_app.c $(pkg-config --cflags --libs serengeti) -o my_app
 
 ### With Conan 2
 
-A Conan 2 recipe is provided at the repository root. It builds `serengeti-ffi`
-with Cargo (Rust 1.100+ must be installed in the build environment) and packages
-the header and shared or static library:
+A Conan 2 recipe is provided at `sdks/c/conanfile.py`. It downloads the
+matching GitHub source tag (`v<version>.tar.gz`), builds `serengeti-ffi` with
+Cargo (Rust 1.100+ must be installed in the build environment) and packages the
+header and shared or static library:
 
 ```bash
-conan create . --build=missing
+conan create sdks/c --build=missing
 # static variant:
-conan create . -o "serengeti/*:shared=False" --build=missing
+conan create sdks/c -o "serengeti/*:shared=False" --build=missing
+
+# Build the recipe from a local checkout before tagging a release:
+SERENGETI_SOURCE_DIR="$PWD" conan create sdks/c --build=missing
 ```
 
 Consume it from a Conan project (`conanfile.txt`):

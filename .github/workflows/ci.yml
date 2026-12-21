@@ -129,7 +129,7 @@ jobs:
         run: |
           export CONAN_HOME="$RUNNER_TEMP/conan-home"
           conan profile detect --force
-          conan create . --build=missing
+          SERENGETI_SOURCE_DIR="$PWD" conan create sdks/c --build=missing
 
       - name: Embedded benchmark smoke test
         run: |

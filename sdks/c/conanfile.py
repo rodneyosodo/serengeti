@@ -1,12 +1,10 @@
 import os
 import platform
-import re
 import shutil
-import sys
 
 from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
-from conan.tools.files import copy
+from conan.tools.files import copy, get
 
 required_conan_version = ">=2.0"
 
@@ -20,29 +18,33 @@ class SerengetiConan(ConanFile):
     topics = ("mqtt", "broker", "embedded", "iot", "messaging")
     package_type = "library"
     settings = "os", "arch", "compiler", "build_type"
+    version = "0.7.1"
     options = {"shared": [True, False], "fPIC": [True, False]}
     default_options = {"shared": True, "fPIC": True}
-    exports_sources = (
-        "Cargo.toml",
-        "Cargo.lock",
-        "LICENSE",
-        "src/*",
-        "crates/serengeti-ffi/*",
-        "benches/*",
-        "examples/*",
-        "sdks/c/include/serengeti.h",
-    )
 
-    def set_version(self):
-        if self.version:
+    def source(self):
+        local_source = os.environ.get("SERENGETI_SOURCE_DIR")
+        if local_source:
+            local_source = os.path.abspath(local_source)
+            if not os.path.isfile(os.path.join(local_source, "Cargo.toml")):
+                raise ConanInvalidConfiguration(
+                    f"SERENGETI_SOURCE_DIR={local_source} does not contain Cargo.toml"
+                )
+            shutil.copytree(
+                local_source,
+                self.source_folder,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(
+                    ".git", "target", "docs", "benchmark", "node_modules", ".next"
+                ),
+            )
             return
-        manifest = os.path.join(self.recipe_folder, "Cargo.toml")
-        with open(manifest, encoding="utf-8") as fh:
-            content = fh.read()
-        match = re.search(r'^version = "([^"]+)"', content, re.MULTILINE)
-        if not match:
-            raise ConanInvalidConfiguration("could not read version from Cargo.toml")
-        self.version = match.group(1)
+        url = (
+            "https://github.com/rodneyosodo/serengeti/archive/refs/tags/"
+            f"v{self.version}.tar.gz"
+        )
+        self.output.info(f"Downloading Serengeti source from {url}")
+        get(self, url=url, destination=self.source_folder, strip_root=True)
 
     def _host_arch(self):
         machine = platform.machine().lower()
