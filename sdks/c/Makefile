@@ -10,7 +10,7 @@ ROOT := $(abspath ../..)
 CARGO ?= cargo
 CC ?= cc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror
-VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' "$(ROOT)/Cargo.toml" | head -1)
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' "$(ROOT)/crates/serengeti/Cargo.toml" | head -1)
 BUILD_DIR := $(ROOT)/target/release
 
 PREFIX ?= /usr/local

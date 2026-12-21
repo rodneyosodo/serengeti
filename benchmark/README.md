@@ -52,10 +52,10 @@ Runs performance tests on a single MQTT broker.
 
 ### 3. `compare.sh`
 
-Dependency-free comparison of throughput, connection rate, idle-connection memory and retained-message memory across any set of running brokers. It uses `examples/loadgen.rs`, a small raw MQTT 3.1.1 load generator that is built with:
+Dependency-free comparison of throughput, connection rate, idle-connection memory and retained-message memory across any set of running brokers. It uses `crates/serengeti/examples/loadgen.rs`, a small raw MQTT 3.1.1 load generator that is built with:
 
 ```bash
-cargo build --release --example loadgen
+cargo build --release -p serengeti --example loadgen
 ```
 
 **Features:**

@@ -7,10 +7,10 @@
 //! describe the broker rather than the client library.
 //!
 //! Examples:
-//!   cargo run --release --example loadgen -- throughput --port 5100 \
+//!   cargo run --release -p serengeti --example loadgen -- throughput --port 5100 \
 //!       --publishers 4 --subscribers 10 --messages 200000 --payload 64
-//!   cargo run --release --example loadgen -- connections --port 5100 --count 5000
-//!   cargo run --release --example loadgen -- idle --port 5100 --count 2000 \
+//!   cargo run --release -p serengeti --example loadgen -- connections --port 5100 --count 5000
+//!   cargo run --release -p serengeti --example loadgen -- idle --port 5100 --count 2000 \
 //!       --pid $(pidof serengeti) --hold-seconds 3
 
 use std::collections::HashMap;

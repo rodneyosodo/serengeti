@@ -50,7 +50,7 @@ export SERENGETI_LIBRARY="$LIB_DIR/$LIB_NAME"
 
 echo "==> building FFI library and loadgen"
 cargo build --release --locked -p serengeti-ffi
-cargo build --release --locked --example loadgen
+cargo build --release --locked -p serengeti --example loadgen
 [ -f "$SERENGETI_LIBRARY" ] || {
     echo "missing $SERENGETI_LIBRARY" >&2
     exit 1
@@ -82,7 +82,7 @@ elif command -v rustup >/dev/null 2>&1 &&
     ! rustup target list --installed 2>/dev/null | grep -qx wasm32-wasip2; then
     echo "wasm32-wasip2 rustup target not installed: skipping Wasm benchmark"
 else
-    cargo build --release --locked --target wasm32-wasip2
+    cargo build --release --locked -p serengeti-cli --target wasm32-wasip2
     if [ -f "$WASM_BROKER" ]; then
         WASM_ENABLED=1
     else

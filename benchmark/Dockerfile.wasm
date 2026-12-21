@@ -10,11 +10,8 @@ RUN apk add --no-cache musl-dev && rustup target add wasm32-wasip2
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-COPY src/ ./src/
-COPY benches/ ./benches/
-COPY examples/ ./examples/
 
-RUN cargo build --release --locked --target wasm32-wasip2
+RUN cargo build --release --locked -p serengeti-cli --target wasm32-wasip2
 
 FROM debian:trixie-slim
 

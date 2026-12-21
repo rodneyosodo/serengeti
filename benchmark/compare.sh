@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compare Serengeti against other MQTT brokers on throughput, connection rate
 # and resident memory using the dependency-free load generator in
-# examples/loadgen.rs.
+# crates/serengeti/examples/loadgen.rs.
 #
 # Usage:
 #   ./benchmark/compare.sh [name:port[:container|pid:pidfile] ...]
@@ -43,7 +43,7 @@ RETAINED_PAYLOAD="${RETAINED_PAYLOAD:-64}"
 
 if [[ ! -x "$LOADGEN" ]]; then
     echo "load generator not found at $LOADGEN" >&2
-    echo "build it with: cargo build --release --example loadgen" >&2
+    echo "build it with: cargo build --release -p serengeti --example loadgen" >&2
     exit 1
 fi
 

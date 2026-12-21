@@ -252,16 +252,16 @@ supports graceful `shutdown()` (and `Drop`), and accepts `auth_file` and
 `storage_path` via `EmbeddedConfig` (`EmbeddedBroker::start(EmbeddedConfig { ... })`).
 Lower-level embedders can call `Broker::bind` and `Broker::serve` with their own
 listener and runtime. API documentation is published on
-[docs.rs](https://docs.rs/serengeti), and the same crate provides the CLI via
-`cargo install serengeti`.
+[docs.rs](https://docs.rs/serengeti). The standalone CLI is the `serengeti-cli`
+crate (`cargo install serengeti-cli`).
 
 Bundled examples (from a repository checkout):
 
 ```bash
-cargo run --example embed            # start/stop an embedded broker
-cargo run --example embed_pubsub     # publish/subscribe with rumqttc
-cargo run --example embed_config     # auth file + Redb retained storage
-cargo run --example custom_listener  # Broker::bind / Broker::serve
+cargo run -p serengeti --example embed            # start/stop an embedded broker
+cargo run -p serengeti --example embed_pubsub     # publish/subscribe with rumqttc
+cargo run -p serengeti --example embed_config     # auth file + Redb retained storage
+cargo run -p serengeti --example custom_listener  # Broker::bind / Broker::serve
 ```
 
 ## WebAssembly

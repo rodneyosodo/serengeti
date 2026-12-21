@@ -14,16 +14,16 @@ High-performance MQTT 3.1.1 and 5.0 broker built in Rust.
 
 ## Quick Start
 
-Run from source:
+Run the CLI from source:
 
 ```bash
-cargo run --release
+cargo run --release -p serengeti-cli
 ```
 
 Or install the CLI from crates.io once published:
 
 ```bash
-cargo install serengeti
+cargo install serengeti-cli
 serengeti
 ```
 
@@ -41,7 +41,7 @@ mosquitto_pub -h localhost -V mqttv5 -t "test/topic" -m "Hello" -q 1
 ## Configuration
 
 ```bash
-cargo run --release -- --enable-auth --auth-file example-auth.json --storage redb --port 1883
+cargo run --release -p serengeti-cli -- --enable-auth --auth-file example-auth.json --storage redb --port 1883
 ```
 
 Full documentation at [docs](https://github.com/rodneyosodo/serengeti/tree/main/docs/content/docs).
@@ -70,15 +70,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For fixed ports, auth/ACL files, or persistent retained storage, use `EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`. See the [embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) and [docs.rs](https://docs.rs/serengeti) for the full Rust API. The same crate ships the `serengeti` CLI (`cargo install serengeti`).
+For fixed ports, auth/ACL files, or persistent retained storage, use `EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`. See the [embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) and [docs.rs](https://docs.rs/serengeti) for the full Rust API. The standalone CLI is the `serengeti-cli` crate (`cargo install serengeti-cli`).
 
 Bundled examples:
 
 ```bash
-cargo run --example embed            # start/stop an embedded broker
-cargo run --example embed_pubsub     # publish/subscribe with rumqttc
-cargo run --example embed_config     # auth file + Redb retained storage
-cargo run --example custom_listener  # Broker::bind / Broker::serve
+cargo run -p serengeti --example embed            # start/stop an embedded broker
+cargo run -p serengeti --example embed_pubsub     # publish/subscribe with rumqttc
+cargo run -p serengeti --example embed_config     # auth file + Redb retained storage
+cargo run -p serengeti --example custom_listener  # Broker::bind / Broker::serve
 ```
 
 ### Other languages
@@ -111,7 +111,7 @@ Serengeti also builds for `wasm32-wasip2` (and `wasm32-wasip1`) and runs as a fu
 
 ```bash
 rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2
+cargo build --release -p serengeti-cli --target wasm32-wasip2
 wasmtime run -S inherit-network -S tcp \
   target/wasm32-wasip2/release/serengeti.wasm --host 127.0.0.1 --port 1883
 ```
@@ -122,19 +122,19 @@ Verify any build without network permission with `--self-test`, and run the end-
 
 ```bash
 cargo test                    # Run tests
-cargo run -- --log-level debug  # Dev mode
+cargo run --release -p serengeti-cli -- --log-level debug  # Dev mode
 ```
 
 Shell completions and a man page are generated from the CLI definition:
 
 ```bash
-cargo run --example generate-completions -- completions
-cargo run --example generate-man-page -- man/serengeti.1
+cargo run -p serengeti --example generate-completions -- completions
+cargo run -p serengeti --example generate-man-page -- man/serengeti.1
 ```
 
 ## Benchmarks
 
-Serengeti is benchmarked with [`benchmark/compare.sh`](https://github.com/rodneyosodo/serengeti/blob/main/benchmark/compare.sh) and the dependency-free MQTT 3.1.1 load generator in [`examples/loadgen.rs`](https://github.com/rodneyosodo/serengeti/blob/main/examples/loadgen.rs). Every broker runs in a Docker container on the same 16-vCPU AMD Ryzen 7 5700U host, with an in-memory backend and authentication disabled. Throughput is QoS 0 fan-out with 64-byte payloads and 50,000 published messages per run (median of 3 runs). Memory is the broker process `VmRSS`: idle is measured after 1,000 connected clients, and retained memory is the RSS increase after storing 20,000 retained messages. The `KiB/conn` column is the increase in `VmRSS` over the pre-connection baseline divided by the 1,000 connections — not total idle RSS divided by connections — and the retained column is measured against a baseline taken after clearing any `bench/retained/*` messages left by a previous run.
+Serengeti is benchmarked with [`benchmark/compare.sh`](https://github.com/rodneyosodo/serengeti/blob/main/benchmark/compare.sh) and the dependency-free MQTT 3.1.1 load generator in [`crates/serengeti/examples/loadgen.rs`](https://github.com/rodneyosodo/serengeti/blob/main/crates/serengeti/examples/loadgen.rs). Every broker runs in a Docker container on the same 16-vCPU AMD Ryzen 7 5700U host, with an in-memory backend and authentication disabled. Throughput is QoS 0 fan-out with 64-byte payloads and 50,000 published messages per run (median of 3 runs). Memory is the broker process `VmRSS`: idle is measured after 1,000 connected clients, and retained memory is the RSS increase after storing 20,000 retained messages. The `KiB/conn` column is the increase in `VmRSS` over the pre-connection baseline divided by the 1,000 connections — not total idle RSS divided by connections — and the retained column is measured against a baseline taken after clearing any `bench/retained/*` messages left by a previous run.
 
 | Broker                     |  1 pub → 10 sub |  4 pub → 10 sub | Connections/s | Idle RSS @ 1k conns | KiB/conn | Retained RSS delta @ 20k |
 | -------------------------- | --------------: | --------------: | ------------: | ------------------: | -------: | -----------------------: |
@@ -189,7 +189,7 @@ What the numbers show:
 Run the comparison yourself against any set of running brokers:
 
 ```bash
-cargo build --release --example loadgen
+cargo build --release -p serengeti --example loadgen
 MESSAGES=50000 ./benchmark/compare.sh serengeti:5100 mosquitto:5104
 
 # Or start every broker, including the Wasm build, in Docker and compare them all

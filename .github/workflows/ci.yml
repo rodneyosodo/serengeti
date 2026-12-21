@@ -44,25 +44,25 @@ jobs:
           shared-key: ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Format
-        run: cargo fmt --package serengeti -- --check
+        run: cargo fmt --all -- --check
 
       - name: Test
-        run: cargo test --all-targets --locked
+        run: cargo test --workspace --all-targets --locked
 
       - name: Integration tests (multi-thread broker runtime)
-        run: cargo test --test mqtt5 --locked
+        run: cargo test -p serengeti --test mqtt5 --locked
         env:
           SERENGETI_TEST_WORKERS: "4"
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Generate CLI docs
         run: |
           set -euo pipefail
           out="$(mktemp -d)"
-          cargo run --locked --example generate-completions -- "$out/completions"
-          cargo run --locked --example generate-man-page -- "$out/serengeti.1"
+          cargo run --locked -p serengeti --example generate-completions -- "$out/completions"
+          cargo run --locked -p serengeti --example generate-man-page -- "$out/serengeti.1"
           test -s "$out/completions/serengeti.bash"
           test -s "$out/completions/_serengeti"
           test -s "$out/serengeti.1"
@@ -163,7 +163,7 @@ jobs:
           shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Build
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+        run: cargo build --release --locked -p serengeti-cli --target "${{ matrix.target }}"
 
   wasm:
     name: Wasm (wasmtime smoke test)

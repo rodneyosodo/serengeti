@@ -18,7 +18,7 @@ see the [Wasm SDK guide](/docs/embedding-wasm) and
 
 ```bash
 rustup target add wasm32-wasip2 wasm32-wasip1
-cargo build --release --target wasm32-wasip2
+cargo build --release -p serengeti-cli --target wasm32-wasip2
 # -> target/wasm32-wasip2/release/serengeti.wasm (~1.4 MiB, stripped)
 ```
 
@@ -83,7 +83,7 @@ Wasm build:
 - runs on a **current-thread** Tokio runtime with the time driver
   only (no worker threads exist in the guest);
 - wraps non-blocking `std::net::TcpStream`s in a small
-  `AsyncRead`/`AsyncWrite` adapter (`src/wasm_stream.rs`) driven by
+  `AsyncRead`/`AsyncWrite` adapter (`crates/serengeti/src/wasm_stream.rs`) driven by
   one reactor task: a `WouldBlock` registers the socket's fd and the
   task waker, and the reactor waits in `poll()` (wasi-libc maps it
   onto `wasi:io/poll`) on every registered fd — session streams, the

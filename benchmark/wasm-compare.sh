@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compare native Serengeti vs the WebAssembly (wasip2/Wasmtime) build
 # with the same dependency-free load generator
-# (examples/loadgen.rs): QoS 0 fan-out, 1 publisher -> 10 subscribers,
+# (crates/serengeti/examples/loadgen.rs): QoS 0 fan-out, 1 publisher -> 10 subscribers,
 # 64-byte payloads.
 #
 # Usage:
@@ -23,11 +23,11 @@ NATIVE_PORT="${NATIVE_PORT:-11901}"
 WASM_PORT="${WASM_PORT:-11902}"
 
 echo "==> building native (release) broker + loadgen"
-cargo build --release --locked
-cargo build --release --locked --example loadgen
+cargo build --release --locked -p serengeti-cli
+cargo build --release --locked -p serengeti --example loadgen
 
 echo "==> building wasm32-wasip2 (release)"
-cargo build --release --locked --target wasm32-wasip2
+cargo build --release --locked -p serengeti-cli --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/serengeti.wasm"
 ls -lh target/release/serengeti "$WASM"
 

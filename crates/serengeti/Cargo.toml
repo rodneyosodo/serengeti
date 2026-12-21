@@ -1,0 +1,61 @@
+[package]
+name = "serengeti"
+version = "0.7.3"
+edition = "2024"
+rust-version = "1.100"
+readme = "../../README.md"
+license = "Apache-2.0"
+description = "High-performance, embeddable MQTT 3.1.1 and 5.0 broker built in Rust"
+repository = "https://github.com/rodneyosodo/serengeti"
+homepage = "https://github.com/rodneyosodo/serengeti#readme"
+documentation = "https://docs.rs/serengeti"
+keywords = ["mqtt", "broker", "iot", "messaging", "embedded"]
+categories = ["network-programming", "asynchronous", "embedded"]
+include = [
+    "/src/**",
+    "/benches/**",
+    "/examples/**",
+    "/tests/mqtt5.rs",
+    "/LICENSE",
+    "/example-auth.json",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+async-trait = "0.1.92"
+bytes = { version = "1.12.2", features = ["serde"] }
+conf = { version = "0.4.5", features = ["completion"] }
+papaya = "0.2.5"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+thiserror = "2.0.21"
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+libc = "0.2"
+tracing = "0.1.44"
+serde_json = "1.0"
+uuid = { version = "1.29.3", features = ["v7", "zerocopy"] }
+
+# Native targets get the full Tokio stack (TCP, signals, blocking pool).
+# On WebAssembly Tokio only supports sync/macros/io-util/rt/time (see
+# `docs/content/docs/wasm.mdx`): the broker uses a std-stream adapter
+# (`src/wasm_stream.rs`) instead of `tokio::net`, and the mmap-backed
+# Redb storage / socket2 listener setup are unavailable there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1.54.1", features = ["full"] }
+socket2 = "0.6"
+redb = "5.0"
+bincode = { version = "2", features = ["serde"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { version = "1.54.1", features = ["sync", "macros", "io-util", "rt", "time"] }
+
+[dev-dependencies]
+clap_mangen = "0.3.4"
+tempfile = "3.27"
+criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
+rumqttc = "0.25"
+
+[[bench]]
+name = "broker"
+harness = false
