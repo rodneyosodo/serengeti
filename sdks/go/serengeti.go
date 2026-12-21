@@ -30,17 +30,33 @@ import (
 
 // Config holds embedded broker options. Zero values use the broker defaults.
 type Config struct {
-	Host                  string
-	Port                  uint16
-	AuthFile              string
-	StoragePath           string
-	BufferSize            uint64
-	SocketBacklog         int64
-	MaxReadBufferSize     uint64
+	// Host is the interface to listen on (default "127.0.0.1"; "0.0.0.0"
+	// exposes the broker on the network).
+	Host string
+	// Port is the TCP port; 0 asks the OS for a free port.
+	Port uint16
+	// AuthFile is an optional path to a Serengeti auth/ACL JSON file.
+	AuthFile string
+	// StoragePath is an optional Redb path for persistent retained messages.
+	// An empty string keeps retained messages in memory.
+	StoragePath string
+	// BufferSize is the socket send/receive buffer size in bytes.
+	BufferSize uint64
+	// SocketBacklog is the TCP listen backlog.
+	SocketBacklog int64
+	// MaxReadBufferSize is the maximum buffered incoming packet size.
+	MaxReadBufferSize uint64
+	// MaxRetainedBufferSize is the maximum cumulative retained-delivery
+	// buffer size for a client.
 	MaxRetainedBufferSize uint64
-	MaxPacketErrors       uint64
-	MessageSendTimeout    uint64
-	WorkerThreads         uint64
+	// MaxPacketErrors is the number of malformed packets tolerated before
+	// disconnecting a client.
+	MaxPacketErrors uint64
+	// MessageSendTimeout is the QoS 1/2 send timeout in seconds.
+	MessageSendTimeout uint64
+	// WorkerThreads is the number of Tokio runtime worker threads; 0 picks
+	// half the available CPUs (minimum 1).
+	WorkerThreads uint64
 }
 
 type wireConfig struct {

@@ -16,11 +16,17 @@ cargo build --release -p serengeti-ffi
 
 ## Use in your program
 
-The module is published from this repository:
+Releases are tagged as `sdks/go/v<version>` so Go can fetch the module directly
+through the Go module proxy:
 
 ```bash
-go get github.com/rodneyosodo/serengeti/sdks/go
+go get github.com/rodneyosodo/serengeti/sdks/go@latest
+# or pin a release:
+go get github.com/rodneyosodo/serengeti/sdks/go@v0.7.2
 ```
+
+The module includes the C header (`serengeti.h`) and a copy of the Apache-2.0
+`LICENSE`; `sdks/go/go.mod` declares the minimum Go version (1.22).
 
 From a checkout, use a `replace` directive or run inside `sdks/go`:
 
@@ -28,10 +34,19 @@ From a checkout, use a `replace` directive or run inside `sdks/go`:
 replace github.com/rodneyosodo/serengeti/sdks/go => /path/to/serengeti/sdks/go
 ```
 
-Because cgo links against `libserengeti`, point the linker at the native library (or install it in a standard linker/library path):
+Because cgo links against `libserengeti`, point the linker at the native library
+(or install it in a standard linker/library path):
 
 ```bash
 export CGO_LDFLAGS="-L/path/to/serengeti/target/release -Wl,-rpath,/path/to/serengeti/target/release"
+```
+
+If you installed the C SDK with pkg-config support (`make -C sdks/c install`),
+you can let pkg-config supply both flags:
+
+```bash
+export CGO_CFLAGS="$(pkg-config --cflags serengeti)"
+export CGO_LDFLAGS="$(pkg-config --libs serengeti)"
 ```
 
 The C header is packaged inside this module (`serengeti.h`) and found

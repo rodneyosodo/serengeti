@@ -118,6 +118,12 @@ Methods: `Start()`, `Start(host, port)`, `StartWithJson(json)`, `CreateBuilder()
 
 ### Go
 
+Releases are tagged as `sdks/go/v<version>` for the Go module proxy:
+
+```bash
+go get github.com/rodneyosodo/serengeti/sdks/go@latest
+```
+
 ```go
 broker, err := serengeti.StartDefault()
 if err != nil { panic(err) }
@@ -125,7 +131,9 @@ defer broker.Close()
 fmt.Println(broker.Address()) // connect MQTT clients to broker.Host(), broker.Port()
 ```
 
-Build/test with cgo pointing at the native library:
+Link against the native library with `CGO_LDFLAGS`, or use the C SDK's
+pkg-config metadata (`CGO_CFLAGS="$(pkg-config --cflags serengeti)"`,
+`CGO_LDFLAGS="$(pkg-config --libs serengeti)"`):
 
 ```bash
 cd sdks/go
