@@ -30,7 +30,7 @@ through the module proxy:
 ```bash
 go get github.com/rodneyosodo/serengeti/sdks/go@latest
 # or pin a release:
-go get github.com/rodneyosodo/serengeti/sdks/go@v0.7.2
+go get github.com/rodneyosodo/serengeti/sdks/go@v0.7.3
 ```
 
 The module includes the C header (`serengeti.h`) and the Apache-2.0 `LICENSE`.
@@ -107,18 +107,18 @@ broker defaults. Use `StartWithJSON(rawJSON)` for the raw C ABI config.
 
 ## API
 
-| Member | Description |
-| --- | --- |
-| `Start(Config)` | Start a broker from structured options |
-| `StartDefault()` | Start on `127.0.0.1` with an OS-assigned port |
-| `StartWithJSON(json)` | Start from raw JSON config |
-| `broker.Host()` | Configured bind host |
-| `broker.Port()` | Actual bound TCP port |
-| `broker.Address()` | `host:port` string |
-| `broker.Running()` | Whether the broker is running |
-| `broker.Stop()` | Gracefully stop (idempotent) |
-| `broker.Close()` | Stop and free the native handle (idempotent) |
-| `LibraryVersion()` | Version string from the native library |
+| Member                | Description                                   |
+| --------------------- | --------------------------------------------- |
+| `Start(Config)`       | Start a broker from structured options        |
+| `StartDefault()`      | Start on `127.0.0.1` with an OS-assigned port |
+| `StartWithJSON(json)` | Start from raw JSON config                    |
+| `broker.Host()`       | Configured bind host                          |
+| `broker.Port()`       | Actual bound TCP port                         |
+| `broker.Address()`    | `host:port` string                            |
+| `broker.Running()`    | Whether the broker is running                 |
+| `broker.Stop()`       | Gracefully stop (idempotent)                  |
+| `broker.Close()`      | Stop and free the native handle (idempotent)  |
+| `LibraryVersion()`    | Version string from the native library        |
 
 ## Example and tests
 
@@ -132,12 +132,13 @@ go run ./cmd/embed-server --port 1883    # host server for benchmarks/scripts
 ```
 
 <Callout>
-  Embedding benchmarks for this SDK run through `./benchmark/embedded-compare.sh`
-  (or `make embedded-bench`). See the main README for results.
+  Embedding benchmarks for this SDK run through
+  `./benchmark/embedded-compare.sh` (or `make embedded-bench`). See the main
+  README for results.
 </Callout>
 
 <Callout>
   For sandboxed or portable hosts, the same broker also ships as a Wasm
-  component for Wasmtime-compatible runtimes with WASI sockets; see the
-  [Wasm SDK guide](/docs/embedding-wasm).
+  component for Wasmtime-compatible runtimes with WASI sockets; see the [Wasm
+  SDK guide](/docs/embedding-wasm).
 </Callout>

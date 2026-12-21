@@ -7,7 +7,7 @@
     <RootNamespace>Serengeti</RootNamespace>
     <AssemblyName>Serengeti</AssemblyName>
     <PackageId>Serengeti</PackageId>
-    <Version>0.7.2</Version>
+    <Version>0.7.3</Version>
     <Description>Embed the Serengeti MQTT broker in .NET processes</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
   </PropertyGroup>
