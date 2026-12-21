@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // The Wasm socket-readiness ticker is started by
-        // `Broker::run` itself (see src/wasm_stream.rs), so library
+        // `Broker::run` itself (see crates/serengeti/src/wasm_stream.rs), so library
         // embedders get serviced sockets too, not just this CLI.
         let address = format!("{}:{}", config.host, config.port);
 

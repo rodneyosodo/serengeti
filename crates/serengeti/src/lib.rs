@@ -116,6 +116,8 @@
 //! serengeti --host 127.0.0.1 --port 1883
 //! ```
 //!
+//! From a repository checkout, run `cargo run --release -p serengeti`.
+//!
 //! ## License
 //!
 //! Apache-2.0.

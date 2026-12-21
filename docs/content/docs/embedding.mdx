@@ -258,10 +258,10 @@ listener and runtime. API documentation is published on
 Bundled examples (from a repository checkout):
 
 ```bash
-cargo run --example embed            # start/stop an embedded broker
-cargo run --example embed_pubsub     # publish/subscribe with rumqttc
-cargo run --example embed_config     # auth file + Redb retained storage
-cargo run --example custom_listener  # Broker::bind / Broker::serve
+cargo run -p serengeti --example embed            # start/stop an embedded broker
+cargo run -p serengeti --example embed_pubsub     # publish/subscribe with rumqttc
+cargo run -p serengeti --example embed_config     # auth file + Redb retained storage
+cargo run -p serengeti --example custom_listener  # Broker::bind / Broker::serve
 ```
 
 ## WebAssembly

@@ -53,22 +53,27 @@ jobs:
       - name: Tag matches Cargo.toml
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti/Cargo.toml | head -1)"
+          ffi_version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti-ffi/Cargo.toml | head -1)"
           tag="${TAG#v}"
           if [ "$version" != "$tag" ]; then
-            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
+            exit 1
+          fi
+          if [ "$ffi_version" != "$version" ]; then
+            echo "::error::crates/serengeti-ffi/Cargo.toml version $ffi_version does not match crates/serengeti/Cargo.toml version $version"
             exit 1
           fi
           echo "releasing serengeti $version"
 
       - name: Format
-        run: cargo fmt --package serengeti -- --check
+        run: cargo fmt --all -- --check
 
       - name: Test
-        run: cargo test --all-targets --locked
+        run: cargo test --workspace --all-targets --locked
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check documentation
         env:
@@ -112,68 +117,78 @@ jobs:
             echo "::notice::CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish"
           fi
 
-      - name: Check whether crate version is already published
-        id: published
+      - name: Publish crates to crates.io
         if: steps.token.outputs.available == 'true'
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          if [ -z "$version" ]; then
-            echo "::error::could not read package version from Cargo.toml"
-            exit 1
-          fi
-          response="$(mktemp)"
-          trap 'rm -f "$response"' EXIT
-          http_code="$(curl --silent --show-error --max-time 30 \
-            -A 'serengeti-release-workflow' \
-            -o "$response" -w '%{http_code}' \
-            https://index.crates.io/se/re/serengeti)"
-          case "$http_code" in
-            200)
-              if python3 - "$response" "$version" <<'PY'
-          import json
-          import sys
-          try:
-              with open(sys.argv[1], encoding="utf-8") as fh:
-                  versions = {
-                      json.loads(line)["vers"]
-                      for line in fh
-                      if line.strip()
-                  }
-          except Exception as exc:
-              print(f"failed to parse crates.io index response: {exc}", file=sys.stderr)
-              sys.exit(2)
-          sys.exit(0 if sys.argv[2] in versions else 1)
-          PY
-              then
-                echo "already=true" >> "$GITHUB_OUTPUT"
-                echo "serengeti $version is already published on crates.io; skipping publish"
-              else
-                rc=$?
-                if [ "$rc" -eq 1 ]; then
-                  echo "already=false" >> "$GITHUB_OUTPUT"
-                  echo "serengeti $version is not published yet; publishing"
-                else
-                  exit "$rc"
-                fi
-              fi
-              ;;
-            404)
-              echo "already=false" >> "$GITHUB_OUTPUT"
-              echo "serengeti $version is not published yet (crate not found); publishing"
-              ;;
-            *)
-              echo "::error::crates.io index lookup failed with HTTP $http_code"
-              cat "$response" >&2 || true
-              exit 1
-              ;;
-          esac
-
-      - name: Publish serengeti to crates.io
-        if: steps.token.outputs.available == 'true' && steps.published.outputs.already != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked -p serengeti
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          packages = [
+              ("serengeti", "crates/serengeti/Cargo.toml"),
+          ]
+          for name, manifest in packages:
+              text = Path(manifest).read_text(encoding="utf-8")
+              match = re.search(r'^version = "([^"]+)"', text, re.MULTILINE)
+              if not match:
+                  sys.exit(f"could not read version from {manifest}")
+              version = match.group(1)
+              if len(name) <= 2:
+                  index_path = f"{len(name)}/{name}"
+              elif len(name) == 3:
+                  index_path = f"3/{name[0]}/{name}"
+              else:
+                  index_path = f"{name[:2]}/{name[2:4]}/{name}"
+              url = f"https://index.crates.io/{index_path}"
+              request = urllib.request.Request(
+                  url, headers={"User-Agent": "serengeti-release-workflow"}
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      lines = response.read().decode("utf-8").splitlines()
+              except urllib.error.HTTPError as error:
+                  if error.code != 404:
+                      raise
+                  lines = []
+              versions = {
+                  json.loads(line)["vers"]
+                  for line in lines
+                  if line.strip()
+              }
+              if version in versions:
+                  print(f"{name} {version} already published; skipping")
+                  continue
+              print(f"publishing {name} {version}")
+              for attempt in range(1, 7):
+                  result = subprocess.run(
+                      ["cargo", "publish", "--locked", "-p", name],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if result.stdout:
+                      print(result.stdout, end="")
+                  if result.stderr:
+                      print(result.stderr, end="", file=sys.stderr)
+                  if result.returncode == 0:
+                      break
+                  if attempt == 6:
+                      sys.exit(result.returncode)
+                  print(
+                      f"cargo publish {name} failed (attempt {attempt}); "
+                      "retrying in case registry/index is still propagating"
+                  )
+                  time.sleep(10)
+              if name == "serengeti":
+                  time.sleep(5)
+          PY
 
   binaries:
     name: Build ${{ matrix.target }}
@@ -213,10 +228,10 @@ jobs:
           shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Build
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+        run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}"
 
       - name: Build C SDK library
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p serengeti-ffi
+        run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}" -p serengeti-ffi
 
       - name: Stage binary and C SDK
         shell: bash
@@ -334,12 +349,12 @@ jobs:
               sdks/c/cmake/serengetiConfigVersion.cmake.in \
               > "$stage/lib/cmake/serengeti/serengetiConfigVersion.cmake"
             install -m 644 sdks/c/README.md "$stage/C-SDK.md"
-            cargo run --locked --example generate-completions -- "$stage/completions"
+            cargo run --locked -p serengeti --example generate-completions -- "$stage/completions"
             if [[ "$target" == *windows* ]]; then
               archive="${name}.zip"
               ( cd dist && zip -qr "$archive" "$name" )
             else
-              cargo run --locked --example generate-man-page -- "$stage/man/serengeti.1"
+              cargo run --locked -p serengeti --example generate-man-page -- "$stage/man/serengeti.1"
               archive="${name}.tar.gz"
               tar -C dist -czf "dist/$archive" "$name"
             fi
@@ -543,25 +558,23 @@ jobs:
 
           ## WebAssembly
 
-          A \`wasm32-wasip2\` component (\`serengeti-${version}-wasm32-wasip2.wasm\`) runs the
-          full MQTT 3.1.1/5.0 broker under Wasmtime with inherited networking:
+          A \`wasm32-wasip2\` component (\`serengeti-${version}-wasm32-wasip2.wasm\`) runs the full MQTT 3.1.1/5.0 broker under Wasmtime with inherited networking:
 
           \`\`\`sh
           wasmtime run -S inherit-network -S tcp serengeti-${version}-wasm32-wasip2.wasm --host 127.0.0.1 --port 1883
           \`\`\`
 
-          Storage is in-memory only on Wasm; see the WebAssembly documentation page for
-          limitations and Wasmer status.
+          Storage is in-memory only on Wasm; see the WebAssembly documentation page for limitations and Wasmer status.
 
           ## Binaries
 
-          | Platform            | Archive                                              |
-          | ------------------- | ---------------------------------------------------- |
-          | Linux (x86-64)      | \`serengeti-${version}-x86_64-unknown-linux-gnu.tar.gz\` |
+          | Platform            | Archive                                                   |
+          | ------------------- | --------------------------------------------------------- |
+          | Linux (x86-64)      | \`serengeti-${version}-x86_64-unknown-linux-gnu.tar.gz\`  |
           | Linux (ARM64)       | \`serengeti-${version}-aarch64-unknown-linux-gnu.tar.gz\` |
-          | Windows (x86-64)    | \`serengeti-${version}-x86_64-pc-windows-msvc.zip\`      |
-          | macOS (Apple silicon) | \`serengeti-${version}-aarch64-apple-darwin.tar.gz\`   |
-          | macOS (Intel)       | \`serengeti-${version}-x86_64-apple-darwin.tar.gz\`     |
+          | Windows (x86-64)    | \`serengeti-${version}-x86_64-pc-windows-msvc.zip\`       |
+          | macOS (Apple silicon) | \`serengeti-${version}-aarch64-apple-darwin.tar.gz\`    |
+          | macOS (Intel)       | \`serengeti-${version}-x86_64-apple-darwin.tar.gz\`       |
 
           Extract the archive for your platform and run the broker inside it:
 
@@ -587,21 +600,16 @@ jobs:
 
           On Windows: \`certutil -hashfile serengeti-${version}-x86_64-pc-windows-msvc.zip SHA256\`.
 
-          Archives include shell completions (bash, elvish, fish, powershell, zsh) in
-          \`completions/\`; Unix archives also include \`man/serengeti.1\`.
-          The Docker image remains Linux-only (amd64 and arm64).
+          Archives include shell completions (bash, elvish, fish, powershell, zsh) in \`completions/\`; Unix archives also include \`man/serengeti.1\`. The Docker image remains Linux-only (amd64 and arm64).
 
           ## C / C++ SDK
 
           Each archive also contains the Serengeti C ABI library:
 
           - \`include/serengeti.h\` — public header (C11 and C++)
-          - \`lib/libserengeti.so\` / \`libserengeti.dylib\` / \`libserengeti.a\` (or
-            \`serengeti.dll\` + import/static libraries on Windows)
-          - \`lib/pkgconfig/serengeti.pc\` — use with
-            \`PKG_CONFIG_PATH=\$PWD/lib/pkgconfig pkg-config --cflags --libs serengeti\`
-          - \`lib/cmake/serengeti/\` — use with \`-DCMAKE_PREFIX_PATH=\$PWD\` and
-            \`find_package(serengeti CONFIG REQUIRED)\` / target \`serengeti::serengeti\`
+          - \`lib/libserengeti.so\` / \`libserengeti.dylib\` / \`libserengeti.a\` (or \`serengeti.dll\` + import/static libraries on Windows)
+          - \`lib/pkgconfig/serengeti.pc\` — use with \`PKG_CONFIG_PATH=\$PWD/lib/pkgconfig pkg-config --cflags --libs serengeti\`
+          - \`lib/cmake/serengeti/\` — use with \`-DCMAKE_PREFIX_PATH=\$PWD\` and \`find_package(serengeti CONFIG REQUIRED)\` / target \`serengeti::serengeti\`
           - \`C-SDK.md\` — C SDK usage guide
 
           ## Go SDK
@@ -612,11 +620,9 @@ jobs:
           go get github.com/rodneyosodo/serengeti/sdks/go@v${version}
           \`\`\`
 
-          It requires Go 1.22+ with cgo and the native \`libserengeti\` library
-          (see the C SDK section above for per-platform libraries).
+          It requires Go 1.22+ with cgo and the native \`libserengeti\` library (see the C SDK section above for per-platform libraries).
 
-          Configuration is read from \`SERENGETI_*\` environment variables or CLI flags
-          (see \`README.md\`). For example, to enable authentication and Redb persistence:
+          Configuration is read from \`SERENGETI_*\` environment variables or CLI flags (see \`README.md\`). For example, to enable authentication and Redb persistence:
 
           \`\`\`sh
           ./serengeti --enable-auth --auth-file example-auth.json --storage redb --port 1883

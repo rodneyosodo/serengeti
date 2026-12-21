@@ -14,11 +14,11 @@ Serengeti also builds for WebAssembly and can be embedded in hosts that provide 
 
 ```bash
 rustup target add wasm32-wasip2
-cargo build --release -p serengeti --target wasm32-wasip2
+cargo build --release -p serengeti --bin serengeti --target wasm32-wasip2
 # -> target/wasm32-wasip2/release/serengeti.wasm (~1.5 MiB)
 ```
 
-The `wasm32-wasip1` core-module build also compiles (`cargo build --release --target wasm32-wasip1`), but the networked broker target is `wasm32-wasip2`.
+The `wasm32-wasip1` core-module build also compiles (`cargo build --release -p serengeti --bin serengeti --target wasm32-wasip1`), but the networked broker target is `wasm32-wasip2`.
 
 ## Run with Wasmtime
 

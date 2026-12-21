@@ -1,4 +1,4 @@
-VERSION ?= $(shell grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+VERSION ?= $(shell grep '^version' crates/serengeti/Cargo.toml | head -1 | cut -d'"' -f2)
 REVISION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CREATED ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 DOCKER_IMAGE_NAME_PREFIX ?= ghcr.io/rodneyosodo/serengeti
@@ -8,16 +8,16 @@ DOCKER_IMAGE_NAME_PREFIX ?= ghcr.io/rodneyosodo/serengeti
 all: build
 
 build:
-	cargo build --release
+	cargo build --release -p serengeti --bin serengeti
 
 run:
-	cargo run --release
+	cargo run --release -p serengeti --
 
 test:
 	cargo test
 
 wasm:
-	cargo build --release --target wasm32-wasip2
+	cargo build --release -p serengeti --bin serengeti --target wasm32-wasip2
 
 wasm-test:
 	bash tests/wasm-smoke.sh

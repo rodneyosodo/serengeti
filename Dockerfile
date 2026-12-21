@@ -6,12 +6,9 @@ RUN apk add --no-cache musl-dev
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-COPY src/ ./src/
-COPY benches/ ./benches/
-COPY examples/ ./examples/
 
 ENV RUSTFLAGS="-C target-cpu=native -C link-arg=-s"
-RUN cargo build --release --locked
+RUN cargo build --release --locked -p serengeti --bin serengeti
 
 FROM alpine:3.25
 

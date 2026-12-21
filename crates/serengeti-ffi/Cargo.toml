@@ -15,5 +15,5 @@ crate-type = ["cdylib", "staticlib"]
 doc = false
 
 [dependencies]
-serengeti-core = { package = "serengeti", path = "../.." }
+serengeti-core = { package = "serengeti", path = "../serengeti" }
 serde_json = "1.0"
