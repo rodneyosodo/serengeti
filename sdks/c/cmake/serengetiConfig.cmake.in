@@ -1,7 +1,7 @@
 # CMake package configuration for the Serengeti C SDK.
-get_filename_component(_serengeti_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
-set(serengeti_INCLUDE_DIRS "${_serengeti_prefix}/include")
-set(_serengeti_lib_dir "${_serengeti_prefix}/lib")
+get_filename_component(_serengeti_default_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(serengeti_INCLUDE_DIRS "@INCLUDEDIR@")
+set(_serengeti_lib_dir "@LIBDIR@")
 
 if(WIN32)
   set(_serengeti_candidates
@@ -39,4 +39,8 @@ if(NOT TARGET serengeti::serengeti)
   set_target_properties(serengeti::serengeti PROPERTIES
     IMPORTED_LOCATION "${_serengeti_library}"
     INTERFACE_INCLUDE_DIRECTORIES "${serengeti_INCLUDE_DIRS}")
+  if(UNIX)
+    set_target_properties(serengeti::serengeti PROPERTIES
+      INTERFACE_LINK_OPTIONS "-Wl,-rpath,${_serengeti_lib_dir}")
+  endif()
 endif()

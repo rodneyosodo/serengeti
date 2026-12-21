@@ -250,6 +250,10 @@ jobs:
                 cp "target/${target}/release/${file}" "$cdir/lib/${file}"
               fi
             done
+            if [[ "$target" == *apple-darwin* ]]; then
+              install_name_tool -id "@rpath/libserengeti.dylib" "$cdir/lib/libserengeti.dylib"
+              codesign --force --sign - "$cdir/lib/libserengeti.dylib"
+            fi
           fi
 
       - name: Upload artifact
@@ -322,6 +326,8 @@ jobs:
               -e "s|@PRIVATE_LIBS@|${private_libs}|g" \
               sdks/c/serengeti.pc.in > "$stage/lib/pkgconfig/serengeti.pc"
             sed -e "s|@VERSION@|${version}|g" \
+              -e 's|@INCLUDEDIR@|${_serengeti_default_prefix}/include|g' \
+              -e 's|@LIBDIR@|${_serengeti_default_prefix}/lib|g' \
               sdks/c/cmake/serengetiConfig.cmake.in \
               > "$stage/lib/cmake/serengeti/serengetiConfig.cmake"
             sed -e "s|@VERSION@|${version}|g" \
@@ -572,8 +578,8 @@ jobs:
           - \`lib/libserengeti.so\` / \`libserengeti.dylib\` / \`libserengeti.a\` (or
             \`serengeti.dll\` + import/static libraries on Windows)
           - \`lib/pkgconfig/serengeti.pc\` — use with
-            \`PKG_CONFIG_PATH=$PWD/lib/pkgconfig pkg-config --cflags --libs serengeti\`
-          - \`lib/cmake/serengeti/\` — use with \`-DCMAKE_PREFIX_PATH=$PWD\` and
+            \`PKG_CONFIG_PATH=\$PWD/lib/pkgconfig pkg-config --cflags --libs serengeti\`
+          - \`lib/cmake/serengeti/\` — use with \`-DCMAKE_PREFIX_PATH=\$PWD\` and
             \`find_package(serengeti CONFIG REQUIRED)\` / target \`serengeti::serengeti\`
           - \`C-SDK.md\` — C SDK usage guide
 

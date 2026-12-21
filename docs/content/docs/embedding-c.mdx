@@ -38,6 +38,10 @@ The SDK can be consumed in three ways:
   `serengeti::serengeti`.
 - **Install from source:** `make -C sdks/c install PREFIX=/usr/local` builds and
   installs the header, libraries, pkg-config file, and CMake config.
+- **Conan 2:** run `conan create . --build=missing` from the repository root
+  (requires Rust 1.100+). The resulting `serengeti/<version>` package provides
+  the header, shared/static library (option `shared=True/False`), and the
+  `serengeti::serengeti` CMake target through `CMakeDeps`/`CMakeToolchain`.
 - **Direct link from a checkout:**
 
 ```bash

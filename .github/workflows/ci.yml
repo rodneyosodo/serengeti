@@ -98,8 +98,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install paho-mqtt
-        run: python3 -m pip install paho-mqtt
+      - name: Install paho-mqtt and Conan
+        run: python3 -m pip install paho-mqtt conan
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -124,6 +124,12 @@ jobs:
 
       - name: Build FFI and run all SDK tests
         run: bash sdks/test.sh
+
+      - name: Conan recipe smoke test
+        run: |
+          export CONAN_HOME="$RUNNER_TEMP/conan-home"
+          conan profile detect --force
+          conan create . --build=missing
 
       - name: Embedded benchmark smoke test
         run: |

@@ -51,6 +51,10 @@ target_link_libraries(my_app PRIVATE serengeti::serengeti)
 
 Configure with `cmake -DCMAKE_PREFIX_PATH=/path/to/extracted/serengeti-prefix ..`.
 
+On macOS the dylib has an `@rpath/libserengeti.dylib` install name. Link consumers
+with an rpath to the extracted or installed `lib` directory (for example
+`-Wl,-rpath,"$PWD/lib"`); the CMake target adds that rpath automatically on Unix.
+
 ### From source
 
 ```bash
@@ -66,6 +70,38 @@ cc my_app.c $(pkg-config --cflags --libs serengeti) -o my_app
 ```
 
 `make -C sdks/c uninstall PREFIX=/usr/local` removes the installed files.
+
+### With Conan 2
+
+A Conan 2 recipe is provided at the repository root. It builds `serengeti-ffi`
+with Cargo (Rust 1.100+ must be installed in the build environment) and packages
+the header and shared or static library:
+
+```bash
+conan create . --build=missing
+# static variant:
+conan create . -o "serengeti/*:shared=False" --build=missing
+```
+
+Consume it from a Conan project (`conanfile.txt`):
+
+```ini
+[requires]
+serengeti/0.7.1
+
+[generators]
+CMakeDeps
+CMakeToolchain
+```
+
+```cmake
+find_package(serengeti CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE serengeti::serengeti)
+```
+
+The recipe builds for the host architecture; cross-building is rejected. To
+share binaries with your team, upload the package to your Conan remote with
+`conan upload "serengeti/*" --remote=<your-remote> -c`.
 
 ## Compile and link
 
