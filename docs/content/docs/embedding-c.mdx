@@ -26,7 +26,19 @@ cargo build --release -p serengeti-ffi
 The public interface is [`sdks/c/include/serengeti.h`](https://github.com/rodneyosodo/serengeti/blob/main/sdks/c/include/serengeti.h);
 it uses `extern "C"` so C++ can include it directly.
 
-## Compile and link
+## Install / link
+
+The SDK can be consumed in three ways:
+
+- **Release archive:** extract the platform archive — it contains
+  `include/serengeti.h`, the shared/static libraries under `lib/`,
+  `lib/pkgconfig/serengeti.pc`, and `lib/cmake/serengeti/`. Use
+  `PKG_CONFIG_PATH=$PWD/lib/pkgconfig pkg-config --cflags --libs serengeti`
+  or CMake `find_package(serengeti CONFIG REQUIRED)` with target
+  `serengeti::serengeti`.
+- **Install from source:** `make -C sdks/c install PREFIX=/usr/local` builds and
+  installs the header, libraries, pkg-config file, and CMake config.
+- **Direct link from a checkout:**
 
 ```bash
 cc -Isdks/c/include my_app.c \

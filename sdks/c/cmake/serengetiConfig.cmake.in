@@ -1,0 +1,46 @@
+# CMake package configuration for the Serengeti C SDK.
+get_filename_component(_serengeti_default_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(serengeti_INCLUDE_DIRS "@INCLUDEDIR@")
+set(_serengeti_lib_dir "@LIBDIR@")
+
+if(WIN32)
+  set(_serengeti_candidates
+    "${_serengeti_lib_dir}/serengeti.dll.lib"
+    "${_serengeti_lib_dir}/serengeti.lib")
+elseif(APPLE)
+  set(_serengeti_candidates
+    "${_serengeti_lib_dir}/libserengeti.dylib"
+    "${_serengeti_lib_dir}/libserengeti.a")
+else()
+  set(_serengeti_candidates
+    "${_serengeti_lib_dir}/libserengeti.so"
+    "${_serengeti_lib_dir}/libserengeti.a")
+endif()
+
+set(_serengeti_library "")
+foreach(_candidate IN LISTS _serengeti_candidates)
+  if(EXISTS "${_candidate}")
+    set(_serengeti_library "${_candidate}")
+    break()
+  endif()
+endforeach()
+
+if(NOT _serengeti_library)
+  set(serengeti_FOUND FALSE)
+  set(serengeti_NOT_FOUND_MESSAGE
+    "No Serengeti library found in ${_serengeti_lib_dir}")
+  return()
+endif()
+
+set(serengeti_VERSION "@VERSION@")
+set(serengeti_LIBRARIES "${_serengeti_library}")
+if(NOT TARGET serengeti::serengeti)
+  add_library(serengeti::serengeti UNKNOWN IMPORTED)
+  set_target_properties(serengeti::serengeti PROPERTIES
+    IMPORTED_LOCATION "${_serengeti_library}"
+    INTERFACE_INCLUDE_DIRECTORIES "${serengeti_INCLUDE_DIRS}")
+  if(UNIX)
+    set_target_properties(serengeti::serengeti PROPERTIES
+      INTERFACE_LINK_OPTIONS "-Wl,-rpath,${_serengeti_lib_dir}")
+  endif()
+endif()

@@ -37,15 +37,32 @@ fi
 echo "==> C/C++ header smoke test"
 CC_BIN="${CC:-cc}"
 C_EXAMPLE="$(mktemp "${TMPDIR:-/tmp}/serengeti-c-example.XXXXXX")"
+C_TEST="$(mktemp "${TMPDIR:-/tmp}/serengeti-c-test.XXXXXX")"
 JAVA_TMP=""
+C_PREFIX=""
 cleanup() {
-    rm -f "$C_EXAMPLE"
+    rm -f "$C_EXAMPLE" "$C_TEST"
     if [ -n "$JAVA_TMP" ]; then rm -rf "$JAVA_TMP"; fi
+    if [ -n "$C_PREFIX" ]; then rm -rf "$C_PREFIX"; fi
 }
 trap cleanup EXIT
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Isdks/c/include sdks/c/example.c \
     -L"$LIB_DIR" -lserengeti -Wl,-rpath,"$LIB_DIR" -o "$C_EXAMPLE"
 "$C_EXAMPLE"
+"$CC_BIN" -std=c11 -Wall -Wextra -Werror -Isdks/c/include sdks/c/test.c \
+    -L"$LIB_DIR" -lserengeti -Wl,-rpath,"$LIB_DIR" -o "$C_TEST"
+"$C_TEST"
+C_PREFIX="$(mktemp -d)"
+make -C sdks/c install PREFIX="$C_PREFIX" >/dev/null
+if command -v pkg-config >/dev/null 2>&1; then
+    PC_PATH="$C_PREFIX/lib/pkgconfig"
+    PC_CFLAGS="$(PKG_CONFIG_PATH="$PC_PATH" pkg-config --cflags serengeti)"
+    PC_LIBS="$(PKG_CONFIG_PATH="$PC_PATH" pkg-config --libs serengeti)"
+    # shellcheck disable=SC2086
+    "$CC_BIN" -std=c11 -Wall -Wextra -Werror $PC_CFLAGS sdks/c/example.c \
+        $PC_LIBS -Wl,-rpath,"$C_PREFIX/lib" -o "$C_TEST"
+    "$C_TEST"
+fi
 
 echo "==> Python SDK"
 PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
