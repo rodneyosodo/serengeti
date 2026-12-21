@@ -89,6 +89,7 @@ echo "==> Go SDK"
 (
     cd sdks/go
     export CGO_LDFLAGS="-L$LIB_DIR -Wl,-rpath,$LIB_DIR"
+    go vet ./...
     go test -count=1 -v ./...
     go run ./cmd/example
 )
