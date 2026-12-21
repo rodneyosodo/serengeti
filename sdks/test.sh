@@ -34,13 +34,6 @@ if ! cmp -s sdks/c/include/serengeti.h sdks/go/serengeti.h; then
     exit 1
 fi
 
-cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-conan_version="$(sed -n 's/^    version = "\(.*\)"/\1/p' sdks/c/conanfile.py | head -1)"
-if [ "$conan_version" != "$cargo_version" ]; then
-    echo "sdks/c/conanfile.py version '$conan_version' does not match Cargo.toml '$cargo_version'" >&2
-    exit 1
-fi
-
 echo "==> C/C++ header smoke test"
 CC_BIN="${CC:-cc}"
 C_EXAMPLE="$(mktemp "${TMPDIR:-/tmp}/serengeti-c-example.XXXXXX")"

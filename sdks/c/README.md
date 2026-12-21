@@ -71,42 +71,6 @@ cc my_app.c $(pkg-config --cflags --libs serengeti) -o my_app
 
 `make -C sdks/c uninstall PREFIX=/usr/local` removes the installed files.
 
-### With Conan 2
-
-A Conan 2 recipe is provided at `sdks/c/conanfile.py`. It downloads the
-matching GitHub source tag (`v<version>.tar.gz`), builds `serengeti-ffi` with
-Cargo (Rust 1.100+ must be installed in the build environment) and packages the
-header and shared or static library:
-
-```bash
-conan create sdks/c --build=missing
-# static variant:
-conan create sdks/c -o "serengeti/*:shared=False" --build=missing
-
-# Build the recipe from a local checkout before tagging a release:
-SERENGETI_SOURCE_DIR="$PWD" conan create sdks/c --build=missing
-```
-
-Consume it from a Conan project (`conanfile.txt`):
-
-```ini
-[requires]
-serengeti/0.7.1
-
-[generators]
-CMakeDeps
-CMakeToolchain
-```
-
-```cmake
-find_package(serengeti CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE serengeti::serengeti)
-```
-
-The recipe builds for the host architecture; cross-building is rejected. To
-share binaries with your team, upload the package to your Conan remote with
-`conan upload "serengeti/*" --remote=<your-remote> -c`.
-
 ## Compile and link
 
 ```bash
