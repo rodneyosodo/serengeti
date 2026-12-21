@@ -509,7 +509,14 @@ jobs:
           version="${TAG#v}"
           module_tag="sdks/go/v${version}"
           if git ls-remote --tags origin "refs/tags/${module_tag}" | grep -q .; then
-            echo "Go module tag ${module_tag} already exists"
+            git fetch --no-tags --force origin "refs/tags/${module_tag}:refs/tags/${module_tag}"
+            existing="$(git rev-parse "refs/tags/${module_tag}^{commit}")"
+            head="$(git rev-parse HEAD)"
+            if [ "$existing" != "$head" ]; then
+              echo "Go module tag ${module_tag} points to ${existing}, not ${head}" >&2
+              exit 1
+            fi
+            echo "Go module tag ${module_tag} already exists at HEAD"
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
