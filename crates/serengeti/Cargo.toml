@@ -23,6 +23,11 @@ include = [
 [package.metadata.docs.rs]
 all-features = true
 
+[[bin]]
+name = "serengeti"
+path = "src/main.rs"
+doc = false
+
 [dependencies]
 async-trait = "0.1.92"
 bytes = { version = "1.12.2", features = ["serde"] }
@@ -33,6 +38,7 @@ thiserror = "2.0.21"
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 libc = "0.2"
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json"] }
 serde_json = "1.0"
 uuid = { version = "1.29.3", features = ["v7", "zerocopy"] }
 

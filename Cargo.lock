@@ -1077,19 +1077,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
-]
-
-[[package]]
-name = "serengeti-cli"
-version = "0.7.3"
-dependencies = [
- "conf",
- "serengeti",
- "tokio",
- "tokio-util",
- "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

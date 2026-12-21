@@ -2,9 +2,13 @@
 //!
 //! A high-performance, embeddable MQTT 3.1.1 and 5.0 broker written in Rust.
 //!
-//! The `serengeti` crate provides the embeddable broker library. The
-//! standalone `serengeti` CLI server lives in the workspace crate
-//! `serengeti-cli` (`cargo install serengeti-cli`).
+//! The `serengeti` crate provides both:
+//!
+//! - a **library** for embedding a full MQTT broker inside a Rust process
+//!   (single listener, QoS 0/1/2, retained messages, wildcards, shared
+//!   subscriptions, MQTT 5.0 properties/sessions, username/password auth and
+//!   ACLs, in-memory or Redb-backed retained storage), and
+//! - the **`serengeti` CLI binary** (`cargo install serengeti`).
 //!
 //! ## Quick start
 //!
@@ -105,14 +109,14 @@
 //!
 //! ## Command line
 //!
-//! The CLI lives in the `serengeti-cli` crate:
+//! Install and run the broker server:
 //!
 //! ```bash
-//! cargo install serengeti-cli
+//! cargo install serengeti
 //! serengeti --host 127.0.0.1 --port 1883
 //! ```
 //!
-//! From a repository checkout, run `cargo run --release -p serengeti-cli`.
+//! From a repository checkout, run `cargo run --release -p serengeti`.
 //!
 //! ## License
 //!

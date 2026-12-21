@@ -252,8 +252,8 @@ supports graceful `shutdown()` (and `Drop`), and accepts `auth_file` and
 `storage_path` via `EmbeddedConfig` (`EmbeddedBroker::start(EmbeddedConfig { ... })`).
 Lower-level embedders can call `Broker::bind` and `Broker::serve` with their own
 listener and runtime. API documentation is published on
-[docs.rs](https://docs.rs/serengeti). The standalone CLI is the `serengeti-cli`
-crate (`cargo install serengeti-cli`).
+[docs.rs](https://docs.rs/serengeti), and the same crate provides the CLI via
+`cargo install serengeti`.
 
 Bundled examples (from a repository checkout):
 

@@ -17,13 +17,13 @@ High-performance MQTT 3.1.1 and 5.0 broker built in Rust.
 Run the CLI from source:
 
 ```bash
-cargo run --release -p serengeti-cli
+cargo run --release -p serengeti
 ```
 
 Or install the CLI from crates.io once published:
 
 ```bash
-cargo install serengeti-cli
+cargo install serengeti
 serengeti
 ```
 
@@ -41,7 +41,7 @@ mosquitto_pub -h localhost -V mqttv5 -t "test/topic" -m "Hello" -q 1
 ## Configuration
 
 ```bash
-cargo run --release -p serengeti-cli -- --enable-auth --auth-file example-auth.json --storage redb --port 1883
+cargo run --release -p serengeti -- --enable-auth --auth-file example-auth.json --storage redb --port 1883
 ```
 
 Full documentation at [docs](https://github.com/rodneyosodo/serengeti/tree/main/docs/content/docs).
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For fixed ports, auth/ACL files, or persistent retained storage, use `EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`. See the [embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) and [docs.rs](https://docs.rs/serengeti) for the full Rust API. The standalone CLI is the `serengeti-cli` crate (`cargo install serengeti-cli`).
+For fixed ports, auth/ACL files, or persistent retained storage, use `EmbeddedBroker::start(EmbeddedConfig { port: 1883, ..Default::default() })`. See the [embedding guide](https://github.com/rodneyosodo/serengeti/blob/main/docs/content/docs/embedding.mdx) and [docs.rs](https://docs.rs/serengeti) for the full Rust API. The same crate ships the `serengeti` CLI (`cargo install serengeti`).
 
 Bundled examples:
 
@@ -111,7 +111,7 @@ Serengeti also builds for `wasm32-wasip2` (and `wasm32-wasip1`) and runs as a fu
 
 ```bash
 rustup target add wasm32-wasip2
-cargo build --release -p serengeti-cli --target wasm32-wasip2
+cargo build --release -p serengeti --bin serengeti --target wasm32-wasip2
 wasmtime run -S inherit-network -S tcp \
   target/wasm32-wasip2/release/serengeti.wasm --host 127.0.0.1 --port 1883
 ```
@@ -122,7 +122,7 @@ Verify any build without network permission with `--self-test`, and run the end-
 
 ```bash
 cargo test                    # Run tests
-cargo run --release -p serengeti-cli -- --log-level debug  # Dev mode
+cargo run --release -p serengeti -- --log-level debug  # Dev mode
 ```
 
 Shell completions and a man page are generated from the CLI definition:

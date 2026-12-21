@@ -8,16 +8,16 @@ DOCKER_IMAGE_NAME_PREFIX ?= ghcr.io/rodneyosodo/serengeti
 all: build
 
 build:
-	cargo build --release -p serengeti-cli
+	cargo build --release -p serengeti --bin serengeti
 
 run:
-	cargo run --release -p serengeti-cli
+	cargo run --release -p serengeti --
 
 test:
 	cargo test
 
 wasm:
-	cargo build --release -p serengeti-cli --target wasm32-wasip2
+	cargo build --release -p serengeti --bin serengeti --target wasm32-wasip2
 
 wasm-test:
 	bash tests/wasm-smoke.sh

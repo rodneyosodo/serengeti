@@ -53,8 +53,8 @@ if [ -n "${SERENGETI_WASM:-}" ]; then
   [ -f "$WASM" ] || fail "SERENGETI_WASM=$WASM does not exist"
   echo "==> using prebuilt $WASM"
 else
-  echo "==> cargo build -p serengeti-cli --target $TARGET $PROFILE_FLAG"
-  cargo build -p serengeti-cli --target "$TARGET" $PROFILE_FLAG --locked
+  echo "==> cargo build -p serengeti --bin serengeti --target $TARGET $PROFILE_FLAG"
+  cargo build -p serengeti --bin serengeti --target "$TARGET" $PROFILE_FLAG --locked
   WASM="target/$TARGET/$PROFILE_DIR/serengeti.wasm"
 fi
 [ -f "$WASM" ] || fail "wasm binary not found at $WASM"
@@ -108,7 +108,7 @@ echo "--- broker log (tail) ---"
 echo "$print_log_tail"
 
 echo "==> [3/4] wasip1 self-test under wasmtime"
-cargo build -p serengeti-cli --target wasm32-wasip1 $PROFILE_FLAG --locked
+cargo build -p serengeti --bin serengeti --target wasm32-wasip1 $PROFILE_FLAG --locked
 WASM1="target/wasm32-wasip1/$PROFILE_DIR/serengeti.wasm"
 "$WASMTIME" run "$WASM1" --self-test | tee /tmp/serengeti-wasm1-selftest.log
 grep -q "serengeti self-test passed" /tmp/serengeti-wasm1-selftest.log \

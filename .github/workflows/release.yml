@@ -54,15 +54,10 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti/Cargo.toml | head -1)"
-          cli_version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti-cli/Cargo.toml | head -1)"
           ffi_version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti-ffi/Cargo.toml | head -1)"
           tag="${TAG#v}"
           if [ "$version" != "$tag" ]; then
             echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
-            exit 1
-          fi
-          if [ "$cli_version" != "$version" ]; then
-            echo "::error::crates/serengeti-cli/Cargo.toml version $cli_version does not match crates/serengeti/Cargo.toml version $version"
             exit 1
           fi
           if [ "$ffi_version" != "$version" ]; then
@@ -139,7 +134,6 @@ jobs:
 
           packages = [
               ("serengeti", "crates/serengeti/Cargo.toml"),
-              ("serengeti-cli", "crates/serengeti-cli/Cargo.toml"),
           ]
           for name, manifest in packages:
               text = Path(manifest).read_text(encoding="utf-8")
@@ -234,10 +228,10 @@ jobs:
           shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Build
-        run: cargo build --release --locked -p serengeti-cli --target "${{ matrix.target }}"
+        run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}"
 
       - name: Build C SDK library
-        run: cargo build --release --locked -p serengeti-cli --target "${{ matrix.target }}" -p serengeti-ffi
+        run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}" -p serengeti-ffi
 
       - name: Stage binary and C SDK
         shell: bash

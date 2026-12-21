@@ -163,7 +163,7 @@ jobs:
           shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Build
-        run: cargo build --release --locked -p serengeti-cli --target "${{ matrix.target }}"
+        run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}"
 
   wasm:
     name: Wasm (wasmtime smoke test)

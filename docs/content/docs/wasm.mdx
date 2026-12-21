@@ -18,7 +18,7 @@ see the [Wasm SDK guide](/docs/embedding-wasm) and
 
 ```bash
 rustup target add wasm32-wasip2 wasm32-wasip1
-cargo build --release -p serengeti-cli --target wasm32-wasip2
+cargo build --release -p serengeti --bin serengeti --target wasm32-wasip2
 # -> target/wasm32-wasip2/release/serengeti.wasm (~1.4 MiB, stripped)
 ```
 

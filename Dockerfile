@@ -8,7 +8,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
 ENV RUSTFLAGS="-C target-cpu=native -C link-arg=-s"
-RUN cargo build --release --locked -p serengeti-cli
+RUN cargo build --release --locked -p serengeti --bin serengeti
 
 FROM alpine:3.25
 

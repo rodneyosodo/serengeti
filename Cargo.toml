@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/serengeti", "crates/serengeti-cli", "crates/serengeti-ffi"]
+members = ["crates/serengeti", "crates/serengeti-ffi"]
 resolver = "3"
 
 [profile.release]

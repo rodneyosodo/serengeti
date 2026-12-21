@@ -23,11 +23,11 @@ NATIVE_PORT="${NATIVE_PORT:-11901}"
 WASM_PORT="${WASM_PORT:-11902}"
 
 echo "==> building native (release) broker + loadgen"
-cargo build --release --locked -p serengeti-cli
+cargo build --release --locked -p serengeti --bin serengeti
 cargo build --release --locked -p serengeti --example loadgen
 
 echo "==> building wasm32-wasip2 (release)"
-cargo build --release --locked -p serengeti-cli --target wasm32-wasip2
+cargo build --release --locked -p serengeti --bin serengeti --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/serengeti.wasm"
 ls -lh target/release/serengeti "$WASM"
 
