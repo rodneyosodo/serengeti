@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "serengeti"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "serengeti-ffi"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde_json",
  "serengeti",
