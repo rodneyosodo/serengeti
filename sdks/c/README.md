@@ -51,9 +51,11 @@ target_link_libraries(my_app PRIVATE serengeti::serengeti)
 
 Configure with `cmake -DCMAKE_PREFIX_PATH=/path/to/extracted/serengeti-prefix ..`.
 
-On macOS the dylib has an `@rpath/libserengeti.dylib` install name. Link consumers
-with an rpath to the extracted or installed `lib` directory (for example
-`-Wl,-rpath,"$PWD/lib"`); the CMake target adds that rpath automatically on Unix.
+On macOS the dylib has an `@rpath/libserengeti.dylib` install name. The
+pkg-config `Libs` line includes `-Wl,-rpath,${libdir}` and the CMake target adds
+the rpath automatically on Unix; consumers linking manually should pass an rpath
+to the extracted or installed `lib` directory (for example
+`-Wl,-rpath,"$PWD/lib"`).
 
 ### From source
 

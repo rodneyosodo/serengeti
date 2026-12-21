@@ -7,6 +7,6 @@ Name: serengeti
 Description: Embeddable MQTT 3.1.1 and 5.0 broker
 URL: https://github.com/rodneyosodo/serengeti
 Version: @VERSION@
-Libs: -L${libdir} -lserengeti
+Libs: -L${libdir} -lserengeti -Wl,-rpath,${libdir}
 Libs.private: @PRIVATE_LIBS@
 Cflags: -I${includedir}
