@@ -346,7 +346,7 @@ jobs:
         run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}"
 
       - name: Build C SDK library
-        run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}" -p serengeti-ffi
+        run: cargo build --release --locked -p serengeti-ffi --target "${{ matrix.target }}"
 
       - name: Stage binary and C SDK
         shell: bash
