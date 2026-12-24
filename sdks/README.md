@@ -37,6 +37,12 @@ All SDKs default to `host = "127.0.0.1"`, `port = 0` (ephemeral). Use the broker
 
 ### Python
 
+Released on PyPI as `serengeti`:
+
+```bash
+pip install serengeti
+```
+
 ```python
 from serengeti import SerengetiBroker
 

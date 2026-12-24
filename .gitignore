@@ -35,3 +35,11 @@ auth.json
 # Generated CLI documentation
 /completions/
 /man/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ruff_cache/
+build/
+dist/

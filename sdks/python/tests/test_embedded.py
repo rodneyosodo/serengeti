@@ -6,7 +6,6 @@ Run from the repository root after building the FFI library:
 """
 
 import threading
-import time
 import unittest
 
 import paho.mqtt.client as mqtt

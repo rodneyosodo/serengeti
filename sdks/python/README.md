@@ -14,12 +14,19 @@ cargo build --release -p serengeti-ffi
 # Windows: target/release/serengeti.dll
 ```
 
-The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (a file or directory), `target/release` / `target/debug` next to the current directory or repository root, or the system loader.
+The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (a file or directory), `target/release` / `target/debug` next to the current directory or repository root, or the system loader. The PyPI package is pure Python and does not bundle the native library; install the C SDK archive or set `SERENGETI_LIBRARY` to the `libserengeti` file or directory.
 
-## Add to your project
+## Install
+
+Releases are published to PyPI as `serengeti`:
 
 ```bash
-# from the repository root
+pip install serengeti
+```
+
+Or install from a repository checkout:
+
+```bash
 pip install ./sdks/python
 ```
 
@@ -98,6 +105,6 @@ PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
 
 ## Wasm alternative
 
-For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see [`../wasm/README.md`](../wasm/README.md).
+For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see the [Wasm SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/wasm/README.md).
 
-See [`../README.md`](../README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.
+See the [SDK overview](https://github.com/rodneyosodo/serengeti/blob/main/sdks/README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.

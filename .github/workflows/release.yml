@@ -55,6 +55,7 @@ jobs:
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti/Cargo.toml | head -1)"
           ffi_version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti-ffi/Cargo.toml | head -1)"
+          python_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
           tag="${TAG#v}"
           if [ "$version" != "$tag" ]; then
             echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
@@ -62,6 +63,10 @@ jobs:
           fi
           if [ "$ffi_version" != "$version" ]; then
             echo "::error::crates/serengeti-ffi/Cargo.toml version $ffi_version does not match crates/serengeti/Cargo.toml version $version"
+            exit 1
+          fi
+          if [ "$python_version" != "$version" ]; then
+            echo "::error::sdks/python/pyproject.toml version $python_version does not match crates/serengeti/Cargo.toml version $version"
             exit 1
           fi
           echo "releasing serengeti $version"
@@ -189,6 +194,116 @@ jobs:
               if name == "serengeti":
                   time.sleep(5)
           PY
+
+  python:
+    name: Publish Python SDK
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.status.outputs.published }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      - name: Build Python package
+        run: |
+          set -euo pipefail
+          uv build --no-sources --out-dir dist/python sdks/python
+          ls -lh dist/python
+
+      - name: Check PyPI token
+        id: token
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$PYPI_API_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::PYPI_API_TOKEN is not configured; skipping PyPI publish"
+          fi
+
+      - name: Publish Python package to PyPI
+        id: publish
+        if: steps.token.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
+          published="$(python3 - "$version" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  "https://pypi.org/pypi/serengeti/json", timeout=30
+              ) as response:
+                  versions = json.load(response)["releases"]
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              versions = {}
+          print("yes" if version in versions else "no")
+          PY
+          )"
+          if [ "$published" = "yes" ]; then
+            echo "serengeti ${version} already published; skipping"
+            exit 0
+          fi
+          uv publish dist/python/*
+
+      - name: Determine Python publication status
+        id: status
+        if: always()
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
+          published="$(python3 - "$version" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  "https://pypi.org/pypi/serengeti/json", timeout=30
+              ) as response:
+                  releases = json.load(response)["releases"]
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              releases = {}
+          print("yes" if releases.get(version) else "no")
+          PY
+          )"
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "yes" ]; then
+            echo "serengeti ${version} is published on PyPI"
+          else
+            echo "serengeti ${version} is not published on PyPI; release notes will use tagged-source install"
+          fi
 
   binaries:
     name: Build ${{ matrix.target }}
@@ -482,7 +597,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: [package, image, wasm]
+    needs: [package, image, wasm, python]
     runs-on: ubuntu-latest
 
     permissions:
@@ -542,6 +657,7 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
+          PYTHON_PUBLISHED: ${{ needs.python.outputs.published }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
@@ -621,6 +737,34 @@ jobs:
           \`\`\`
 
           It requires Go 1.22+ with cgo and the native \`libserengeti\` library (see the C SDK section above for per-platform libraries).
+
+          EOF
+          if [ "${PYTHON_PUBLISHED:-no}" = "yes" ]; then
+            cat >> release-notes.md <<EOF
+          ## Python SDK
+
+          The Python package is published to PyPI as \`serengeti\`:
+
+          \`\`\`sh
+          pip install serengeti==${version}
+          \`\`\`
+
+          It requires Python 3.9+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          EOF
+          else
+            cat >> release-notes.md <<EOF
+          ## Python SDK
+
+          The Python package was not published to PyPI for this release. Install the Python SDK from the tagged source:
+
+          \`\`\`sh
+          pip install "git+https://github.com/rodneyosodo/serengeti.git@${TAG}#subdirectory=sdks/python"
+          \`\`\`
+
+          Or extract the source archive and run \`pip install ./sdks/python\`. It requires Python 3.9+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          EOF
+          fi
+          cat >> release-notes.md <<EOF
 
           Configuration is read from \`SERENGETI_*\` environment variables or CLI flags (see \`README.md\`). For example, to enable authentication and Redb persistence:
 
