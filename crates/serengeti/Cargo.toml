@@ -1,6 +1,6 @@
 [package]
 name = "serengeti"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 rust-version = "1.100"
 readme = "../../README.md"
@@ -12,12 +12,12 @@ documentation = "https://docs.rs/serengeti"
 keywords = ["mqtt", "broker", "iot", "messaging", "embedded"]
 categories = ["network-programming", "asynchronous", "embedded"]
 include = [
-    "/src/**",
-    "/benches/**",
-    "/examples/**",
-    "/tests/mqtt5.rs",
-    "/LICENSE",
-    "/example-auth.json",
+  "/src/**",
+  "/benches/**",
+  "/examples/**",
+  "/tests/mqtt5.rs",
+  "/LICENSE",
+  "/example-auth.json",
 ]
 
 [package.metadata.docs.rs]
