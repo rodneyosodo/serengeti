@@ -98,6 +98,20 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Lint Python SDK
+        uses: astral-sh/ruff-action@v4.1.0
+        with:
+          version: "0.17.8"
+          src: sdks/python
+          args: check
+
+      - name: Check Python SDK formatting
+        uses: astral-sh/ruff-action@v4.1.0
+        with:
+          version: "0.17.8"
+          src: sdks/python
+          args: format --check --diff
+
       - name: Install paho-mqtt
         run: python3 -m pip install paho-mqtt
 
@@ -125,14 +139,19 @@ jobs:
       - name: Build FFI and run all SDK tests
         run: bash sdks/test.sh
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+
       - name: Build and test Python package
         run: |
           set -euo pipefail
-          python3 -m pip install --upgrade build
           out="$(mktemp -d)"
-          python3 -m build --outdir "$out/dist" sdks/python
-          python3 -m pip install --force-reinstall --no-deps "$out"/dist/*.whl
-          SERENGETI_LIBRARY="$PWD/target/release/libserengeti.so" \
+          uv build --no-sources --out-dir "$out/dist" sdks/python
+          uv pip install --target "$out/site" --no-deps "$out"/dist/*.whl
+          PYTHONPATH="$out/site" SERENGETI_LIBRARY="$PWD/target/release/libserengeti.so" \
             python3 -m unittest discover -s sdks/python/tests -v
 
       - name: Embedded benchmark smoke test

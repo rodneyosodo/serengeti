@@ -9,9 +9,9 @@ import os
 import platform
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
-_LIB: Optional[ctypes.CDLL] = None
+_LIB: ctypes.CDLL | None = None
 
 _PLATFORM_LIBRARY = {
     "Linux": "libserengeti.so",
@@ -142,18 +142,18 @@ class SerengetiBroker:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
-        auth_file: Optional[str] = None,
-        storage_path: Optional[str] = None,
-        buffer_size: Optional[int] = None,
-        socket_backlog: Optional[int] = None,
-        max_read_buffer_size: Optional[int] = None,
-        max_retained_buffer_size: Optional[int] = None,
-        max_packet_errors: Optional[int] = None,
-        message_send_timeout: Optional[int] = None,
-        worker_threads: Optional[int] = None,
-        config: Optional[Dict[str, Any]] = None,
+        auth_file: str | None = None,
+        storage_path: str | None = None,
+        buffer_size: int | None = None,
+        socket_backlog: int | None = None,
+        max_read_buffer_size: int | None = None,
+        max_retained_buffer_size: int | None = None,
+        max_packet_errors: int | None = None,
+        message_send_timeout: int | None = None,
+        worker_threads: int | None = None,
+        config: dict[str, Any] | None = None,
     ) -> None:
-        payload: Dict[str, Any] = {"host": host, "port": port}
+        payload: dict[str, Any] = {"host": host, "port": port}
         if config:
             unknown = set(config) - _CONFIG_FIELDS
             if unknown:
@@ -176,12 +176,12 @@ class SerengetiBroker:
 
         self._lib = _load_library()
         self._lock = threading.RLock()
-        self._handle: Optional[int] = None
+        self._handle: int | None = None
         self._host = str(payload.get("host", host))
         self._running = False
         self._start(payload)
 
-    def _start(self, payload: Dict[str, Any]) -> None:
+    def _start(self, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload).encode("utf-8")
         with self._lock:
             error = ctypes.c_void_p()
@@ -196,7 +196,7 @@ class SerengetiBroker:
             self._running = True
 
     @classmethod
-    def start(cls, **kwargs: Any) -> "SerengetiBroker":
+    def start(cls, **kwargs: Any) -> SerengetiBroker:
         """Start a broker; equivalent to constructing ``SerengetiBroker(**kwargs)``."""
         return cls(**kwargs)
 
@@ -232,9 +232,7 @@ class SerengetiBroker:
             if rc != 0:
                 message = self._lib.serengeti_broker_last_error(self._handle)
                 text = (
-                    message.decode("utf-8", "replace")
-                    if message
-                    else "unknown error"
+                    message.decode("utf-8", "replace") if message else "unknown error"
                 )
                 raise RuntimeError(f"failed to stop broker: {text}")
 
@@ -247,7 +245,7 @@ class SerengetiBroker:
             self._running = False
             self._lib.serengeti_broker_free(handle)
 
-    def __enter__(self) -> "SerengetiBroker":
+    def __enter__(self) -> SerengetiBroker:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
