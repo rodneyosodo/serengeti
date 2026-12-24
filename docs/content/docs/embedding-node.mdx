@@ -16,8 +16,9 @@ See [Embedding](/docs/embedding) for the shared configuration reference and the
   `try/finally` with `broker.close()` on older releases)
 - A C compiler (`cc`/`gcc`/`clang`) and Node headers (`node_api.h`) to build
   the tiny N-API shim. The supplied `scripts/build-addon.js` build workflow is
-  supported on Linux and macOS only; on Windows rebuild
-  `native/serengeti_addon.c` with MSVC.
+  supported on Linux and macOS only; on Windows the npm install lifecycle skips
+  addon compilation with a warning. Build the addon under WSL or with a
+  POSIX-compatible toolchain.
 - The native Serengeti library built once:
 
 ```bash
@@ -47,6 +48,18 @@ Or install from a repository checkout:
 ```bash
 npm install ./sdks/node
 ```
+
+On Linux and macOS the package's install lifecycle builds the addon
+automatically. You can also install without running lifecycle scripts and
+build the addon explicitly:
+
+```bash
+npm install --ignore-scripts serengeti-mqtt
+node node_modules/serengeti-mqtt/scripts/build-addon.js
+```
+
+On Windows, lifecycle addon compilation is skipped with a warning; use WSL or a
+POSIX-compatible toolchain to build the addon.
 
 To build the addon directly from a checkout without installing:
 

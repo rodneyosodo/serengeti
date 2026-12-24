@@ -253,6 +253,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
+          lookup_failed=0
           published="$(python3 - "$version" <<'PY'
           import json
           import sys
@@ -267,11 +268,20 @@ jobs:
                   versions = json.load(response)["releases"]
           except urllib.error.HTTPError as error:
               if error.code != 404:
-                  raise
+                  print(f"PyPI lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
               versions = {}
+          except Exception as error:
+              print(f"PyPI lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
           print("yes" if version in versions else "no")
           PY
-          )"
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            echo "::notice::Could not query PyPI for serengeti ${version}; proceeding with publish"
+          fi
           if [ "$published" = "yes" ]; then
             echo "serengeti ${version} already published; skipping"
             exit 0
@@ -284,6 +294,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
+          lookup_failed=0
           published="$(python3 - "$version" <<'PY'
           import json
           import sys
@@ -298,11 +309,21 @@ jobs:
                   releases = json.load(response)["releases"]
           except urllib.error.HTTPError as error:
               if error.code != 404:
-                  raise
+                  print(f"PyPI lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
               releases = {}
+          except Exception as error:
+              print(f"PyPI lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
           print("yes" if releases.get(version) else "no")
           PY
-          )"
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            published="no"
+            echo "::notice::Could not query PyPI for serengeti ${version}; treating it as unpublished"
+          fi
           echo "published=${published}" >> "$GITHUB_OUTPUT"
           if [ "$published" = "yes" ]; then
             echo "serengeti ${version} is published on PyPI"
@@ -333,6 +354,7 @@ jobs:
       - name: Build Node.js package
         run: |
           set -euo pipefail
+          mkdir -p dist/node
           npm pack ./sdks/node --pack-destination dist/node
           ls -lh dist/node
 
@@ -357,6 +379,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(node -p "require('./sdks/node/package.json').version")"
+          lookup_failed=0
           published="$(python3 - "$version" <<'PY'
           import json
           import sys
@@ -371,11 +394,20 @@ jobs:
                   data = json.load(response)
           except urllib.error.HTTPError as error:
               if error.code != 404:
-                  raise
+                  print(f"npm registry lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
               data = {}
+          except Exception as error:
+              print(f"npm registry lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
           print("yes" if data.get("version") == version else "no")
           PY
-          )"
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            echo "::notice::Could not query npm registry for serengeti-mqtt ${version}; proceeding with publish"
+          fi
           if [ "$published" = "yes" ]; then
             echo "serengeti-mqtt ${version} already published; skipping"
             exit 0
@@ -388,6 +420,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(node -p "require('./sdks/node/package.json').version")"
+          lookup_failed=0
           published="$(python3 - "$version" <<'PY'
           import json
           import sys
@@ -402,11 +435,21 @@ jobs:
                   data = json.load(response)
           except urllib.error.HTTPError as error:
               if error.code != 404:
-                  raise
+                  print(f"npm registry lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
               data = {}
+          except Exception as error:
+              print(f"npm registry lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
           print("yes" if data.get("version") == version else "no")
           PY
-          )"
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            published="no"
+            echo "::notice::Could not query npm registry for serengeti-mqtt ${version}; treating it as unpublished"
+          fi
           echo "published=${published}" >> "$GITHUB_OUTPUT"
           if [ "$published" = "yes" ]; then
             echo "serengeti-mqtt ${version} is published on npm"
@@ -429,9 +472,11 @@ jobs:
             runner: windows-latest
           - target: aarch64-apple-darwin
             runner: macos-latest
+            optional: true
           - target: x86_64-apple-darwin
             runner: macos-15-intel
 
+    continue-on-error: ${{ matrix.optional == true }}
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -543,11 +588,15 @@ jobs:
           )
           mkdir -p dist
           for target in "${targets[@]}"; do
+            ext=""
+            if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+            if [[ ! -f "binaries/serengeti-${target}${ext}" ]]; then
+              echo "::notice::Skipping ${target}: binary artifact was not produced"
+              continue
+            fi
             name="serengeti-${version}-${target}"
             stage="dist/${name}"
             mkdir -p "$stage"
-            ext=""
-            if [[ "$target" == *windows* ]]; then ext=".exe"; fi
             install -Dm755 "binaries/serengeti-${target}${ext}" "$stage/serengeti${ext}"
             install -Dm644 LICENSE README.md example-auth.json "$stage/"
             install -d "$stage/include" "$stage/lib/pkgconfig" "$stage/lib/cmake/serengeti"
@@ -771,6 +820,25 @@ jobs:
         run: |
           set -euo pipefail
           version="${TAG#v}"
+          binaries_table=""
+          add_binary_row() {
+            target="$1"
+            label="$2"
+            archive=""
+            if [ -f "dist/serengeti-${version}-${target}.tar.gz" ]; then
+              archive="serengeti-${version}-${target}.tar.gz"
+            elif [ -f "dist/serengeti-${version}-${target}.zip" ]; then
+              archive="serengeti-${version}-${target}.zip"
+            fi
+            if [ -n "$archive" ]; then
+              binaries_table="${binaries_table}$(printf '| %s | `%s` |' "$label" "$archive")"$'\n'
+            fi
+          }
+          add_binary_row x86_64-unknown-linux-gnu "Linux (x86-64)"
+          add_binary_row aarch64-unknown-linux-gnu "Linux (ARM64)"
+          add_binary_row x86_64-pc-windows-msvc "Windows (x86-64)"
+          add_binary_row aarch64-apple-darwin "macOS (Apple silicon)"
+          add_binary_row x86_64-apple-darwin "macOS (Intel)"
           cat > release-notes.md <<EOF
           Serengeti is a high-performance MQTT 3.1.1 broker built in Rust.
 
@@ -794,13 +862,9 @@ jobs:
 
           ## Binaries
 
-          | Platform            | Archive                                                   |
-          | ------------------- | --------------------------------------------------------- |
-          | Linux (x86-64)      | \`serengeti-${version}-x86_64-unknown-linux-gnu.tar.gz\`  |
-          | Linux (ARM64)       | \`serengeti-${version}-aarch64-unknown-linux-gnu.tar.gz\` |
-          | Windows (x86-64)    | \`serengeti-${version}-x86_64-pc-windows-msvc.zip\`       |
-          | macOS (Apple silicon) | \`serengeti-${version}-aarch64-apple-darwin.tar.gz\`    |
-          | macOS (Intel)       | \`serengeti-${version}-x86_64-apple-darwin.tar.gz\`       |
+          | Platform | Archive |
+          | --- | --- |
+          ${binaries_table}
 
           Extract the archive for your platform and run the broker inside it:
 
@@ -884,7 +948,7 @@ jobs:
           npm install serengeti-mqtt@${version}
           \`\`\`
 
-          The install script builds the small N-API addon from source on Linux and macOS; on Windows rebuild \`native/serengeti_addon.c\` with MSVC. It also requires the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          The install script builds the small N-API addon from source on Linux and macOS; on Windows lifecycle addon compilation is skipped with a warning (use WSL or a POSIX-compatible toolchain to build it). It also requires the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
           EOF
           else
             cat >> release-notes.md <<EOF
@@ -897,7 +961,7 @@ jobs:
           cd serengeti && npm install ./sdks/node
           \`\`\`
 
-          It requires Node.js 18+, a C compiler and Node headers to build the addon (Linux/macOS; on Windows rebuild \`native/serengeti_addon.c\` with MSVC), and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          It requires Node.js 18+, a C compiler and Node headers to build the addon (Linux/macOS; on Windows lifecycle addon compilation is skipped with a warning, so build the addon under WSL or with a POSIX-compatible toolchain), and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
           EOF
           fi
           cat >> release-notes.md <<EOF
@@ -909,6 +973,7 @@ jobs:
           \`\`\`
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file release-notes.md
             gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.wasm dist/*.sha256 dist/SHA256SUMS --clobber
           else
             gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/*.wasm dist/*.sha256 dist/SHA256SUMS \

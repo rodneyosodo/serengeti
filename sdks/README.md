@@ -24,7 +24,7 @@ Each SDK directory has its own README with install steps, quickstart, API, and t
 | Language  | SDK path                                             | Requirement                                                                            |
 | --------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Python    | [`python/`](./python) · [README](./python/README.md) | Python 3.9+ (`ctypes`, stdlib only); `paho-mqtt` for the example/tests                 |
-| Node.js   | [`node/`](./node) · [README](./node/README.md)       | Node 18+ and a C compiler to build the tiny N-API shim (Linux/macOS build script; Windows requires rebuilding with MSVC) |
+| Node.js   | [`node/`](./node) · [README](./node/README.md)       | Node 18+ and a C compiler to build the tiny N-API shim (Linux/macOS build script; Windows install skips addon build) |
 | Java      | [`java/`](./java) · [README](./java/README.md)       | JDK 22+ (Foreign Function & Memory API); run with `--enable-native-access=ALL-UNNAMED` |
 | C# / .NET | [`csharp/`](./csharp) · [README](./csharp/README.md) | .NET 8 SDK/runtime                                                                     |
 | Go        | [`go/`](./go) · [README](./go/README.md)             | Go 1.22+ with cgo and a C compiler                                                     |

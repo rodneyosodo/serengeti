@@ -45,10 +45,15 @@ function findCompiler() {
 }
 
 if (process.platform === "win32") {
-  throw new Error(
+  const message =
     "Building the Node addon on Windows is not supported by this script; " +
-      "rebuild native/serengeti_addon.c with MSVC or build under Linux/macOS.",
-  );
+    "use Linux, macOS, or WSL, or compile native/serengeti_addon.c with a " +
+    "POSIX-compatible toolchain.";
+  if (process.env.npm_lifecycle_event === "install") {
+    console.warn(`warning: ${message} Skipping addon build during install.`);
+    process.exit(0);
+  }
+  throw new Error(message);
 }
 
 const includeDir = findHeaders();

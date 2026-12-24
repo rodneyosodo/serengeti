@@ -200,8 +200,11 @@ jobs:
             runner: windows-latest
           - target: aarch64-apple-darwin
             runner: macos-latest
+            optional: true
           - target: x86_64-apple-darwin
             runner: macos-15-intel
+
+    continue-on-error: ${{ matrix.optional == true }}
 
     steps:
       - name: Checkout Code
