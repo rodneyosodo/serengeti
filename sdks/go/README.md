@@ -22,7 +22,7 @@ through the Go module proxy:
 ```bash
 go get github.com/rodneyosodo/serengeti/sdks/go@latest
 # or pin a release:
-go get github.com/rodneyosodo/serengeti/sdks/go@v0.7.5
+go get github.com/rodneyosodo/serengeti/sdks/go@v0.7.6
 ```
 
 The module includes the C header (`serengeti.h`) and a copy of the Apache-2.0
