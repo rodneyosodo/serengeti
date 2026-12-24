@@ -19,8 +19,10 @@ function loadAddon() {
     }
   }
   throw new Error(
-    "Serengeti Node addon is not built. Run `node scripts/build-addon.js` " +
-      "(or `npm run build`) inside sdks/node first.",
+    "Serengeti Node addon is not built. On Linux or macOS, run " +
+      "`node node_modules/serengeti-mqtt/scripts/build-addon.js` " +
+      "(or `npm run build` inside the package). On Windows, build the addon " +
+      "under WSL or with a POSIX-compatible toolchain.",
   );
 }
 
