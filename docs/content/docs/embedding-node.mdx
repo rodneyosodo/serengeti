@@ -30,15 +30,28 @@ cargo build --release -p serengeti-ffi
 The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory),
 `target/release` / `target/debug` next to the current directory or repository
 root, or the system loader (via `dlopen` when no filesystem candidate matches).
+The npm package builds the small N-API addon on install but does not bundle the
+native `libserengeti` library; install the C SDK archive or set
+`SERENGETI_LIBRARY` to the library file or directory.
 
-## Build and install
+## Install
+
+Releases are published to npm as `serengeti-mqtt`:
 
 ```bash
-# from the repository root
-node sdks/node/scripts/build-addon.js
+npm install serengeti-mqtt
+```
 
-# or install the package (its install script builds the addon)
+Or install from a repository checkout:
+
+```bash
 npm install ./sdks/node
+```
+
+To build the addon directly from a checkout without installing:
+
+```bash
+node sdks/node/scripts/build-addon.js
 ```
 
 `NODE_INCLUDE_DIR` can be set if your Node headers are not in a standard
@@ -47,7 +60,7 @@ location (for example `/usr/include/node`).
 ## Quickstart
 
 ```js
-const { SerengetiBroker } = require("./sdks/node"); // or "serengeti" when installed
+const { SerengetiBroker } = require("./sdks/node"); // or "serengeti-mqtt" when installed
 
 const broker = new SerengetiBroker(); // 127.0.0.1, OS-assigned port
 console.log(`MQTT broker listening on ${broker.address}`); // 127.0.0.1:<port>

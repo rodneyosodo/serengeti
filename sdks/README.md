@@ -62,8 +62,14 @@ PYTHONPATH=sdks/python python3 sdks/python/examples/pubsub.py
 
 ### Node.js
 
+Released on npm as `serengeti-mqtt`:
+
+```bash
+npm install serengeti-mqtt
+```
+
 ```js
-const { SerengetiBroker } = require("./sdks/node");
+const { SerengetiBroker } = require("serengeti-mqtt");
 
 const broker = new SerengetiBroker(); // { host, port, authFile, ... }
 console.log(broker.address); // 127.0.0.1:<port>

@@ -154,6 +154,32 @@ jobs:
           PYTHONPATH="$out/site" SERENGETI_LIBRARY="$PWD/target/release/libserengeti.so" \
             python3 -m unittest discover -s sdks/python/tests -v
 
+      - name: Build and test Node.js package
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          lib="$PWD/target/release/libserengeti.so"
+          npm pack ./sdks/node --pack-destination "$out"
+          mkdir -p "$out/app"
+          npm install --prefix "$out/app" --ignore-scripts --no-audit --no-fund "$out"/serengeti-mqtt-*.tgz
+          (
+            cd "$out/app/node_modules/serengeti-mqtt"
+            node scripts/build-addon.js
+          )
+          (
+            cd "$out/app"
+            SERENGETI_LIBRARY="$lib" node -e '
+              const assert = require("node:assert/strict");
+              const { SerengetiBroker, findLibrary, libraryVersion } = require("serengeti-mqtt");
+              assert.ok(findLibrary());
+              assert.match(libraryVersion(), /^\d+\.\d+\.\d+/);
+              const broker = new SerengetiBroker();
+              assert.ok(broker.port > 0);
+              console.log("node package ok:", broker.address);
+              broker.close();
+            '
+          )
+
       - name: Embedded benchmark smoke test
         run: |
           MESSAGES=1000 RUNS=1 CONNECTIONS=20 RETAINED_MESSAGES=50 \

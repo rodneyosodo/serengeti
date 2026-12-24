@@ -56,6 +56,7 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti/Cargo.toml | head -1)"
           ffi_version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti-ffi/Cargo.toml | head -1)"
           python_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
+          node_version="$(python3 -c 'import json; print(json.load(open("sdks/node/package.json"))["version"])')"
           tag="${TAG#v}"
           if [ "$version" != "$tag" ]; then
             echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
@@ -67,6 +68,10 @@ jobs:
           fi
           if [ "$python_version" != "$version" ]; then
             echo "::error::sdks/python/pyproject.toml version $python_version does not match crates/serengeti/Cargo.toml version $version"
+            exit 1
+          fi
+          if [ "$node_version" != "$version" ]; then
+            echo "::error::sdks/node/package.json version $node_version does not match crates/serengeti/Cargo.toml version $version"
             exit 1
           fi
           echo "releasing serengeti $version"
@@ -303,6 +308,110 @@ jobs:
             echo "serengeti ${version} is published on PyPI"
           else
             echo "serengeti ${version} is not published on PyPI; release notes will use tagged-source install"
+          fi
+
+  node:
+    name: Publish Node.js SDK
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.status.outputs.published }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Build Node.js package
+        run: |
+          set -euo pipefail
+          npm pack ./sdks/node --pack-destination dist/node
+          ls -lh dist/node
+
+      - name: Check npm token
+        id: token
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NPM_TOKEN is not configured; skipping npm publish"
+          fi
+
+      - name: Publish Node.js package to npm
+        id: publish
+        if: steps.token.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./sdks/node/package.json').version")"
+          published="$(python3 - "$version" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  f"https://registry.npmjs.org/serengeti-mqtt/{version}", timeout=30
+              ) as response:
+                  data = json.load(response)
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              data = {}
+          print("yes" if data.get("version") == version else "no")
+          PY
+          )"
+          if [ "$published" = "yes" ]; then
+            echo "serengeti-mqtt ${version} already published; skipping"
+            exit 0
+          fi
+          npm publish "dist/node/serengeti-mqtt-${version}.tgz" --access public
+
+      - name: Determine npm publication status
+        id: status
+        if: always()
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./sdks/node/package.json').version")"
+          published="$(python3 - "$version" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  f"https://registry.npmjs.org/serengeti-mqtt/{version}", timeout=30
+              ) as response:
+                  data = json.load(response)
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              data = {}
+          print("yes" if data.get("version") == version else "no")
+          PY
+          )"
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "yes" ]; then
+            echo "serengeti-mqtt ${version} is published on npm"
+          else
+            echo "serengeti-mqtt ${version} is not published on npm; release notes will use tagged-source install"
           fi
 
   binaries:
@@ -597,7 +706,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: [package, image, wasm, python]
+    needs: [package, image, wasm, python, node]
     runs-on: ubuntu-latest
 
     permissions:
@@ -658,6 +767,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHON_PUBLISHED: ${{ needs.python.outputs.published }}
+          NODE_PUBLISHED: ${{ needs.node.outputs.published }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
@@ -762,6 +872,32 @@ jobs:
           \`\`\`
 
           Or extract the source archive and run \`pip install ./sdks/python\`. It requires Python 3.9+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          EOF
+          fi
+          if [ "${NODE_PUBLISHED:-no}" = "yes" ]; then
+            cat >> release-notes.md <<EOF
+          ## Node.js SDK
+
+          The Node.js package is published to npm as \`serengeti-mqtt\`:
+
+          \`\`\`sh
+          npm install serengeti-mqtt@${version}
+          \`\`\`
+
+          The install script builds the small N-API addon from source on Linux and macOS; on Windows rebuild \`native/serengeti_addon.c\` with MSVC. It also requires the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          EOF
+          else
+            cat >> release-notes.md <<EOF
+          ## Node.js SDK
+
+          The Node.js package was not published to npm for this release. Install the Node.js SDK from the tagged source:
+
+          \`\`\`sh
+          git clone --branch ${TAG} --depth 1 https://github.com/rodneyosodo/serengeti.git
+          cd serengeti && npm install ./sdks/node
+          \`\`\`
+
+          It requires Node.js 18+, a C compiler and Node headers to build the addon (Linux/macOS; on Windows rebuild \`native/serengeti_addon.c\` with MSVC), and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
           EOF
           fi
           cat >> release-notes.md <<EOF

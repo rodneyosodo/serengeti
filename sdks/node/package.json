@@ -1,10 +1,26 @@
 {
-  "name": "serengeti",
+  "name": "serengeti-mqtt",
   "version": "0.7.5",
   "description": "Embed the Serengeti MQTT broker in Node.js processes",
   "main": "index.js",
   "types": "index.d.ts",
   "license": "Apache-2.0",
+  "homepage": "https://github.com/rodneyosodo/serengeti/blob/main/sdks/node/README.md",
+  "bugs": {
+    "url": "https://github.com/rodneyosodo/serengeti/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rodneyosodo/serengeti.git",
+    "directory": "sdks/node"
+  },
+  "keywords": [
+    "mqtt",
+    "broker",
+    "iot",
+    "messaging",
+    "embedded"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -12,7 +28,9 @@
     "index.js",
     "index.d.ts",
     "native",
-    "scripts"
+    "scripts",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "install": "node scripts/build-addon.js",
