@@ -125,6 +125,16 @@ jobs:
       - name: Build FFI and run all SDK tests
         run: bash sdks/test.sh
 
+      - name: Build and test Python package
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade build
+          out="$(mktemp -d)"
+          python3 -m build --outdir "$out/dist" sdks/python
+          python3 -m pip install --force-reinstall --no-deps "$out"/dist/*.whl
+          SERENGETI_LIBRARY="$PWD/target/release/libserengeti.so" \
+            python3 -m unittest discover -s sdks/python/tests -v
+
       - name: Embedded benchmark smoke test
         run: |
           MESSAGES=1000 RUNS=1 CONNECTIONS=20 RETAINED_MESSAGES=50 \

@@ -1,13 +1,35 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "serengeti"
 version = "0.7.3"
 description = "Embed the Serengeti MQTT broker in Python processes"
+readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["mqtt", "broker", "iot", "messaging", "embedded"]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Communications",
+  "Topic :: Internet",
+]
+
+[project.urls]
+Homepage = "https://github.com/rodneyosodo/serengeti#readme"
+Repository = "https://github.com/rodneyosodo/serengeti"
+Documentation = "https://github.com/rodneyosodo/serengeti/blob/main/sdks/python/README.md"
+Issues = "https://github.com/rodneyosodo/serengeti/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

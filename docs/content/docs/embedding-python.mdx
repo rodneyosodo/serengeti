@@ -25,16 +25,25 @@ cargo build --release -p serengeti-ffi
 
 The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (a file or directory),
 `target/release` / `target/debug` next to the current directory or repository
-root, or the system loader.
+root, or the system loader. The PyPI package is pure Python and does not bundle
+the native library; install the C SDK archive or set `SERENGETI_LIBRARY` to the
+`libserengeti` file or directory.
 
 ## Install
 
+Releases are published to PyPI as `serengeti`:
+
 ```bash
-# from the repository root
+pip install serengeti
+```
+
+Or install from a repository checkout:
+
+```bash
 pip install ./sdks/python
 ```
 
-Or point `PYTHONPATH` at the SDK without installing:
+To work directly from a checkout without installing, point `PYTHONPATH` at the SDK:
 
 ```bash
 export PYTHONPATH="$PWD/sdks/python"
