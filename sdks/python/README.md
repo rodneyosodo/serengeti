@@ -105,6 +105,6 @@ PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
 
 ## Wasm alternative
 
-For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see [`../wasm/README.md`](../wasm/README.md).
+For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see the [Wasm SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/wasm/README.md).
 
-See [`../README.md`](../README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.
+See the [SDK overview](https://github.com/rodneyosodo/serengeti/blob/main/sdks/README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.
