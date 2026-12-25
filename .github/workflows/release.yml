@@ -471,10 +471,11 @@ jobs:
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             optional: true
           - target: x86_64-apple-darwin
             runner: macos-15-intel
+            optional: true
 
     continue-on-error: ${{ matrix.optional == true }}
     runs-on: ${{ matrix.runner }}
@@ -495,6 +496,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
 
       - name: Build
         run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}"
