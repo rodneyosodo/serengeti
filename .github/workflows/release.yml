@@ -470,14 +470,7 @@ jobs:
             runner: ubuntu-24.04-arm
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
-          - target: aarch64-apple-darwin
-            runner: macos-15-intel
-            optional: true
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            optional: true
 
-    continue-on-error: ${{ matrix.optional == true }}
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -587,8 +580,6 @@ jobs:
             x86_64-unknown-linux-gnu
             aarch64-unknown-linux-gnu
             x86_64-pc-windows-msvc
-            aarch64-apple-darwin
-            x86_64-apple-darwin
           )
           mkdir -p dist
           for target in "${targets[@]}"; do
@@ -841,8 +832,6 @@ jobs:
           add_binary_row x86_64-unknown-linux-gnu "Linux (x86-64)"
           add_binary_row aarch64-unknown-linux-gnu "Linux (ARM64)"
           add_binary_row x86_64-pc-windows-msvc "Windows (x86-64)"
-          add_binary_row aarch64-apple-darwin "macOS (Apple silicon)"
-          add_binary_row x86_64-apple-darwin "macOS (Intel)"
           cat > release-notes.md <<EOF
           Serengeti is a high-performance MQTT 3.1.1 broker built in Rust.
 
@@ -869,6 +858,8 @@ jobs:
           | Platform | Archive |
           | --- | --- |
           ${binaries_table}
+
+          macOS archives are built and uploaded to this release by the separate optional macOS release workflow when macOS runners are available; each has a matching \`.sha256\` file.
 
           Extract the archive for your platform and run the broker inside it:
 
