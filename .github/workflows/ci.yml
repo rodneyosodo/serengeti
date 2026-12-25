@@ -198,13 +198,6 @@ jobs:
             runner: ubuntu-24.04-arm
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            optional: true
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-
-    continue-on-error: ${{ matrix.optional == true }}
 
     steps:
       - name: Checkout Code
@@ -219,6 +212,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
 
       - name: Build
         run: cargo build --release --locked -p serengeti --bin serengeti --target "${{ matrix.target }}"
