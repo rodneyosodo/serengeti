@@ -99,14 +99,17 @@ jobs:
             tar -C dist -czf "dist/${name}.tar.gz" "$name"
             ( cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256" )
           done
-          for attempt in $(seq 1 40); do
+          for attempt in $(seq 1 180); do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break
             fi
-            sleep 15
+            if [ $((attempt % 4)) -eq 0 ]; then
+              echo "Waiting for release $TAG to be created (timeout 90 minutes)..."
+            fi
+            sleep 30
           done
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::release $TAG was not created in time" >&2
+            echo "::error::release $TAG was not created within 90 minutes" >&2
             exit 1
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
