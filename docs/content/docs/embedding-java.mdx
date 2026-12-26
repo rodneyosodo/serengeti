@@ -29,19 +29,36 @@ next to the current directory or its parents. It does not search system library
 directories; set `SERENGETI_LIBRARY` (or `-Dserengeti.library`) to an explicit
 library path when installing it elsewhere.
 
-## Add to your project
+## Install
 
-Compile the single source file `sdks/java/src/main/java/io/serengeti/SerengetiBroker.java`
-into your project (there are no Maven/Gradle dependencies beyond the JDK):
+Releases are published to Maven Central as `io.github.rodneyosodo:serengeti`:
 
-```bash
-javac -d out sdks/java/src/main/java/io/serengeti/SerengetiBroker.java
+```xml
+<dependency>
+  <groupId>io.github.rodneyosodo</groupId>
+  <artifactId>serengeti</artifactId>
+  <version>0.7.7</version>
+</dependency>
 ```
 
-On newer JDKs, run with:
+Or with Gradle:
+
+```groovy
+implementation("io.github.rodneyosodo:serengeti:0.7.7")
+```
+
+The artifact has no external dependencies beyond the JDK and does not bundle the
+native `libserengeti` library. On newer JDKs, run with:
 
 ```bash
-java --enable-native-access=ALL-UNNAMED -cp out:... your.Main
+java --enable-native-access=ALL-UNNAMED -cp ... your.Main
+```
+
+Alternatively, compile the single source file
+`sdks/java/src/main/java/io/serengeti/SerengetiBroker.java` into your project:
+
+```bash
+javac --release 22 -d out sdks/java/src/main/java/io/serengeti/SerengetiBroker.java
 ```
 
 ## Quickstart
