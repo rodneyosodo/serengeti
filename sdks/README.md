@@ -83,6 +83,16 @@ Build the addon with `node sdks/node/scripts/build-addon.js` (or `npm run build`
 
 ### Java
 
+Released to Maven Central as `io.github.rodneyosodo:serengeti`:
+
+```xml
+<dependency>
+  <groupId>io.github.rodneyosodo</groupId>
+  <artifactId>serengeti</artifactId>
+  <version>0.7.7</version>
+</dependency>
+```
+
 ```java
 import io.serengeti.SerengetiBroker;
 

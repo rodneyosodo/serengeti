@@ -180,6 +180,15 @@ jobs:
             '
           )
 
+      - name: Build Java package
+        run: |
+          set -euo pipefail
+          mvn -B -f sdks/java/pom.xml -DskipTests package
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/java/pom.xml").getroot().findtext("{*}version"))')"
+          jar tf "sdks/java/target/serengeti-${version}.jar" | grep -q '^io/serengeti/SerengetiBroker.class$'
+          jar tf "sdks/java/target/serengeti-${version}-sources.jar" | grep -q '^io/serengeti/SerengetiBroker.java$'
+          jar tf "sdks/java/target/serengeti-${version}-javadoc.jar" | grep -q 'SerengetiBroker.html$'
+
       - name: Embedded benchmark smoke test
         run: |
           MESSAGES=1000 RUNS=1 CONNECTIONS=20 RETAINED_MESSAGES=50 \

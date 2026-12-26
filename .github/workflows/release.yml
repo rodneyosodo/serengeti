@@ -57,6 +57,7 @@ jobs:
           ffi_version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti-ffi/Cargo.toml | head -1)"
           python_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
           node_version="$(python3 -c 'import json; print(json.load(open("sdks/node/package.json"))["version"])')"
+          java_version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/java/pom.xml").getroot().findtext("{*}version"))')"
           tag="${TAG#v}"
           if [ "$version" != "$tag" ]; then
             echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
@@ -72,6 +73,10 @@ jobs:
           fi
           if [ "$node_version" != "$version" ]; then
             echo "::error::sdks/node/package.json version $node_version does not match crates/serengeti/Cargo.toml version $version"
+            exit 1
+          fi
+          if [ "$java_version" != "$version" ]; then
+            echo "::error::sdks/java/pom.xml version $java_version does not match crates/serengeti/Cargo.toml version $version"
             exit 1
           fi
           echo "releasing serengeti $version"
@@ -457,6 +462,164 @@ jobs:
             echo "serengeti-mqtt ${version} is not published on npm; release notes will use tagged-source install"
           fi
 
+  java:
+    name: Publish Java SDK
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.status.outputs.published }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('sdks/java/pom.xml') }}
+
+      - name: Build Java package
+        run: |
+          set -euo pipefail
+          mvn -B -f sdks/java/pom.xml -DskipTests package
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/java/pom.xml").getroot().findtext("{*}version"))')"
+          jar tf "sdks/java/target/serengeti-${version}.jar" | grep -q '^io/serengeti/SerengetiBroker.class$'
+          jar tf "sdks/java/target/serengeti-${version}-sources.jar" | grep -q '^io/serengeti/SerengetiBroker.java$'
+          jar tf "sdks/java/target/serengeti-${version}-javadoc.jar" | grep -q 'SerengetiBroker.html$'
+
+      - name: Check Maven Central credentials
+        id: credentials
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          if [ -n "$MAVEN_CENTRAL_USERNAME" ] && [ -n "$MAVEN_CENTRAL_PASSWORD" ] && [ -n "$MAVEN_GPG_PRIVATE_KEY" ] && [ -n "$MAVEN_GPG_PASSPHRASE" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Maven Central credentials or GPG secrets are not configured; skipping Maven Central publish"
+          fi
+
+      - name: Publish Java package to Maven Central
+        id: publish
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/java/pom.xml").getroot().findtext("{*}version"))')"
+          lookup_failed=0
+          published="$(python3 - "$version" <<'PY'
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          url = (
+              "https://repo1.maven.org/maven2/io/github/rodneyosodo/"
+              f"serengeti/{version}/serengeti-{version}.pom"
+          )
+          try:
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  print("yes" if response.status == 200 else "no")
+          except urllib.error.HTTPError as error:
+              if error.code == 404:
+                  print("no")
+              else:
+                  print(f"Maven Central lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
+          except Exception as error:
+              print(f"Maven Central lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
+          PY
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            echo "::notice::Could not query Maven Central for io.github.rodneyosodo:serengeti:${version}; proceeding with publish"
+          fi
+          if [ "$published" = "yes" ]; then
+            echo "io.github.rodneyosodo:serengeti:${version} already published; skipping"
+            exit 0
+          fi
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<EOF
+          <settings>
+            <servers>
+              <server>
+                <id>central</id>
+                <username>${MAVEN_CENTRAL_USERNAME}</username>
+                <password>${MAVEN_CENTRAL_PASSWORD}</password>
+              </server>
+            </servers>
+          </settings>
+          EOF
+          printf '%s' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+          mvn -B -f sdks/java/pom.xml -Prelease deploy
+
+      - name: Determine Maven Central publication status
+        id: status
+        if: always()
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/java/pom.xml").getroot().findtext("{*}version"))')"
+          lookup_failed=0
+          published="$(python3 - "$version" <<'PY'
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          url = (
+              "https://repo1.maven.org/maven2/io/github/rodneyosodo/"
+              f"serengeti/{version}/serengeti-{version}.pom"
+          )
+          try:
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  print("yes" if response.status == 200 else "no")
+          except urllib.error.HTTPError as error:
+              if error.code == 404:
+                  print("no")
+              else:
+                  print(f"Maven Central lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
+          except Exception as error:
+              print(f"Maven Central lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
+          PY
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            published="no"
+            echo "::notice::Could not query Maven Central for io.github.rodneyosodo:serengeti:${version}; treating it as unpublished"
+          fi
+          if [ "${{ steps.publish.outcome }}" = "success" ]; then
+            published="yes"
+          fi
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "yes" ]; then
+            echo "io.github.rodneyosodo:serengeti:${version} is published on Maven Central"
+          else
+            echo "io.github.rodneyosodo:serengeti:${version} is not published on Maven Central; release notes will use tagged-source install"
+          fi
+
   binaries:
     name: Build ${{ matrix.target }}
     needs: verify
@@ -750,7 +913,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: [package, image, wasm, python, node]
+    needs: [package, image, wasm, python, node, java]
     runs-on: ubuntu-latest
 
     permissions:
@@ -812,6 +975,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHON_PUBLISHED: ${{ needs.python.outputs.published }}
           NODE_PUBLISHED: ${{ needs.node.outputs.published }}
+          JAVA_PUBLISHED: ${{ needs.java.outputs.published }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
@@ -957,6 +1121,38 @@ jobs:
           \`\`\`
 
           It requires Node.js 18+, a C compiler and Node headers to build the addon (Linux/macOS; on Windows lifecycle addon compilation is skipped with a warning, so build the addon under WSL or with a POSIX-compatible toolchain), and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          EOF
+          fi
+          if [ "${JAVA_PUBLISHED:-no}" = "yes" ]; then
+            cat >> release-notes.md <<EOF
+          ## Java SDK
+
+          The Java package is published to Maven Central as \`io.github.rodneyosodo:serengeti\`:
+
+          \`\`\`xml
+          <dependency>
+            <groupId>io.github.rodneyosodo</groupId>
+            <artifactId>serengeti</artifactId>
+            <version>${version}</version>
+          </dependency>
+          \`\`\`
+
+          Gradle: \`implementation("io.github.rodneyosodo:serengeti:${version}")\`.
+
+          It requires Java 22+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` or \`-Dserengeti.library\` to the library file or directory, and run with \`--enable-native-access=ALL-UNNAMED\` on newer JDKs.
+          EOF
+          else
+            cat >> release-notes.md <<EOF
+          ## Java SDK
+
+          The Java package was not published to Maven Central for this release. Build the Java SDK from the tagged source:
+
+          \`\`\`sh
+          git clone --branch ${TAG} --depth 1 https://github.com/rodneyosodo/serengeti.git
+          cd serengeti && mvn -B -f sdks/java/pom.xml -DskipTests package
+          \`\`\`
+
+          Or compile \`sdks/java/src/main/java/io/serengeti/SerengetiBroker.java\` with \`javac --release 22\`. It requires Java 22+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` or \`-Dserengeti.library\` to the library file or directory, and run with \`--enable-native-access=ALL-UNNAMED\` on newer JDKs.
           EOF
           fi
           cat >> release-notes.md <<EOF

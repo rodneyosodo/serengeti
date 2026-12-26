@@ -16,18 +16,34 @@ cargo build --release -p serengeti-ffi
 
 The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory), the `serengeti.library` system property, or `target/release` / `target/debug` next to the current directory or its parents. It does not search system library directories; set `SERENGETI_LIBRARY` (or `-Dserengeti.library`) to an explicit library path when installing it elsewhere.
 
-## Add to your project
+## Install
 
-Copy/compile the single source file [`src/main/java/io/serengeti/SerengetiBroker.java`](./src/main/java/io/serengeti/SerengetiBroker.java) into your project, or add it as a source root. There are no Maven/Gradle dependencies beyond the standard JDK.
+Releases are published to Maven Central as `io.github.rodneyosodo:serengeti`:
+
+```xml
+<dependency>
+  <groupId>io.github.rodneyosodo</groupId>
+  <artifactId>serengeti</artifactId>
+  <version>0.7.7</version>
+</dependency>
+```
+
+Or with Gradle:
+
+```groovy
+implementation("io.github.rodneyosodo:serengeti:0.7.7")
+```
+
+The artifact has no external dependencies beyond the JDK and does not bundle the native `libserengeti` library. On newer JDKs, run with:
+
+```bash
+java --enable-native-access=ALL-UNNAMED -cp ... your.Main
+```
+
+Alternatively, copy/compile the single source file [`src/main/java/io/serengeti/SerengetiBroker.java`](./src/main/java/io/serengeti/SerengetiBroker.java) into your project:
 
 ```bash
 javac -d out src/main/java/io/serengeti/SerengetiBroker.java
-```
-
-On newer JDKs, run with:
-
-```bash
-java --enable-native-access=ALL-UNNAMED -cp out:... your.Main
 ```
 
 ## Quickstart
@@ -104,6 +120,6 @@ SERENGETI_LIBRARY="$PWD/target/release/libserengeti.so" \
 
 ## Wasm alternative
 
-For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see [`../wasm/README.md`](../wasm/README.md).
+For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see the [Wasm SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/wasm/README.md).
 
-See [`../README.md`](../README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.
+See the [SDK overview](https://github.com/rodneyosodo/serengeti/blob/main/sdks/README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.
