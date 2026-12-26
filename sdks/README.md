@@ -89,7 +89,7 @@ Released to Maven Central as `io.github.rodneyosodo:serengeti`:
 <dependency>
   <groupId>io.github.rodneyosodo</groupId>
   <artifactId>serengeti</artifactId>
-  <version>0.7.7</version>
+  <version>0.7.8</version>
 </dependency>
 ```
 

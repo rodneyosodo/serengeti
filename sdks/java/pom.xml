@@ -6,7 +6,7 @@
 
   <groupId>io.github.rodneyosodo</groupId>
   <artifactId>serengeti</artifactId>
-  <version>0.7.7</version>
+  <version>0.7.8</version>
   <packaging>jar</packaging>
 
   <name>Serengeti Java SDK</name>
