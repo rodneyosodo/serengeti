@@ -8,7 +8,17 @@
     <AssemblyName>Serengeti</AssemblyName>
     <PackageId>Serengeti</PackageId>
     <Version>0.7.8</Version>
+    <Authors>Rodney Osodo</Authors>
     <Description>Embed the Serengeti MQTT broker in .NET processes</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/rodneyosodo/serengeti</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/rodneyosodo/serengeti</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>mqtt;broker;iot;messaging;embedded</PackageTags>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>
