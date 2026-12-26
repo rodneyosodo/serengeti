@@ -189,6 +189,30 @@ jobs:
           jar tf "sdks/java/target/serengeti-${version}-sources.jar" | grep -q '^io/serengeti/SerengetiBroker.java$'
           jar tf "sdks/java/target/serengeti-${version}-javadoc.jar" | grep -q 'SerengetiBroker.html$'
 
+      - name: Build C# / .NET package
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          dotnet pack sdks/csharp/src/Serengeti/Serengeti.csproj -c Release -o "$out/pkg"
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/csharp/src/Serengeti/Serengeti.csproj").getroot().findtext(".//Version"))')"
+          python3 - "$out/pkg/Serengeti.${version}.nupkg" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as package:
+              names = set(package.namelist())
+          required = {
+              "lib/net8.0/Serengeti.dll",
+              "README.md",
+              "LICENSE",
+              "Serengeti.nuspec",
+          }
+          missing = required - names
+          if missing:
+              raise SystemExit(f"missing from nupkg: {sorted(missing)}")
+          print("nupkg contents ok")
+          PY
+
       - name: Embedded benchmark smoke test
         run: |
           MESSAGES=1000 RUNS=1 CONNECTIONS=20 RETAINED_MESSAGES=50 \

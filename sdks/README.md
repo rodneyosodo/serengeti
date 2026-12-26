@@ -117,6 +117,12 @@ Run with `java --enable-native-access=ALL-UNNAMED ...` on newer JDKs. Methods: `
 
 ### C# / .NET
 
+Released on NuGet as `Serengeti`:
+
+```bash
+dotnet add package Serengeti --version 0.7.8
+```
+
 ```csharp
 using Serengeti;
 

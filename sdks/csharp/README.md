@@ -16,9 +16,25 @@ cargo build --release -p serengeti-ffi
 
 The SDK finds `libserengeti` through `SERENGETI_LIBRARY` (file or directory), `target/release` / `target/debug` next to the current directory, its parent directories, or the application base directory, falling back to the system loader.
 
-## Add to your project
+## Install
 
-Reference [`src/Serengeti/Serengeti.csproj`](./src/Serengeti/Serengeti.csproj) from your project:
+Releases are published to NuGet as `Serengeti`:
+
+```bash
+dotnet add package Serengeti --version 0.7.8
+```
+
+Or add a package reference:
+
+```xml
+<ItemGroup>
+  <PackageReference Include="Serengeti" Version="0.7.8" />
+</ItemGroup>
+```
+
+The package requires .NET 8+ and does not bundle the native `libserengeti` library.
+
+Alternatively, reference [`src/Serengeti/Serengeti.csproj`](./src/Serengeti/Serengeti.csproj) from a repository checkout:
 
 ```xml
 <ItemGroup>
@@ -83,6 +99,6 @@ Set `SERENGETI_LIBRARY` if the native library is not under `target/release` or a
 
 ## Wasm alternative
 
-For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see [`../wasm/README.md`](../wasm/README.md).
+For sandboxed or portable hosts, the same broker also ships as a Wasm component for Wasmtime-compatible runtimes with WASI sockets; see the [Wasm SDK README](https://github.com/rodneyosodo/serengeti/blob/main/sdks/wasm/README.md).
 
-See [`../README.md`](../README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.
+See the [SDK overview](https://github.com/rodneyosodo/serengeti/blob/main/sdks/README.md) for shared options, the C ABI, and embedding benchmarks for the other languages.

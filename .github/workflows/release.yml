@@ -58,6 +58,7 @@ jobs:
           python_version="$(sed -n 's/^version = "\(.*\)"/\1/p' sdks/python/pyproject.toml | head -1)"
           node_version="$(python3 -c 'import json; print(json.load(open("sdks/node/package.json"))["version"])')"
           java_version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/java/pom.xml").getroot().findtext("{*}version"))')"
+          csharp_version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/csharp/src/Serengeti/Serengeti.csproj").getroot().findtext(".//Version"))')"
           tag="${TAG#v}"
           if [ "$version" != "$tag" ]; then
             echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
@@ -77,6 +78,10 @@ jobs:
           fi
           if [ "$java_version" != "$version" ]; then
             echo "::error::sdks/java/pom.xml version $java_version does not match crates/serengeti/Cargo.toml version $version"
+            exit 1
+          fi
+          if [ "$csharp_version" != "$version" ]; then
+            echo "::error::sdks/csharp/src/Serengeti/Serengeti.csproj version $csharp_version does not match crates/serengeti/Cargo.toml version $version"
             exit 1
           fi
           echo "releasing serengeti $version"
@@ -620,6 +625,156 @@ jobs:
             echo "io.github.rodneyosodo:serengeti:${version} is not published on Maven Central; release notes will use tagged-source install"
           fi
 
+  csharp:
+    name: Publish C# / .NET SDK
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.status.outputs.published }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build C# / .NET package
+        run: |
+          set -euo pipefail
+          dotnet pack sdks/csharp/src/Serengeti/Serengeti.csproj -c Release -o dist/csharp
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/csharp/src/Serengeti/Serengeti.csproj").getroot().findtext(".//Version"))')"
+          python3 - "dist/csharp/Serengeti.${version}.nupkg" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as package:
+              names = set(package.namelist())
+          required = {
+              "lib/net8.0/Serengeti.dll",
+              "README.md",
+              "LICENSE",
+              "Serengeti.nuspec",
+          }
+          missing = required - names
+          if missing:
+              raise SystemExit(f"missing from nupkg: {sorted(missing)}")
+          print("nupkg contents ok")
+          PY
+          ls -lh dist/csharp
+
+      - name: Check NuGet API key
+        id: token
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -n "$NUGET_API_KEY" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NUGET_API_KEY is not configured; skipping NuGet publish"
+          fi
+
+      - name: Publish C# / .NET package to NuGet
+        id: publish
+        if: steps.token.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/csharp/src/Serengeti/Serengeti.csproj").getroot().findtext(".//Version"))')"
+          lookup_failed=0
+          published="$(python3 - "$version" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  "https://api.nuget.org/v3-flatcontainer/serengeti/index.json", timeout=30
+              ) as response:
+                  versions = json.load(response).get("versions", [])
+          except urllib.error.HTTPError as error:
+              if error.code == 404:
+                  versions = []
+              else:
+                  print(f"NuGet lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
+          except Exception as error:
+              print(f"NuGet lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
+          print("yes" if version.lower() in {v.lower() for v in versions} else "no")
+          PY
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            echo "::notice::Could not query NuGet for Serengeti ${version}; proceeding with publish"
+          fi
+          if [ "$published" = "yes" ]; then
+            echo "Serengeti ${version} already published; skipping"
+            exit 0
+          fi
+          dotnet nuget push "dist/csharp/Serengeti.${version}.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+      - name: Determine NuGet publication status
+        id: status
+        if: always()
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("sdks/csharp/src/Serengeti/Serengeti.csproj").getroot().findtext(".//Version"))')"
+          lookup_failed=0
+          published="$(python3 - "$version" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          try:
+              with urllib.request.urlopen(
+                  "https://api.nuget.org/v3-flatcontainer/serengeti/index.json", timeout=30
+              ) as response:
+                  versions = json.load(response).get("versions", [])
+          except urllib.error.HTTPError as error:
+              if error.code == 404:
+                  versions = []
+              else:
+                  print(f"NuGet lookup failed: HTTP {error.code}", file=sys.stderr)
+                  print("no")
+                  sys.exit(10)
+          except Exception as error:
+              print(f"NuGet lookup failed: {error}", file=sys.stderr)
+              print("no")
+              sys.exit(10)
+          print("yes" if version.lower() in {v.lower() for v in versions} else "no")
+          PY
+          )" || lookup_failed=$?
+          if [ "$lookup_failed" -ne 0 ]; then
+            published="no"
+            echo "::notice::Could not query NuGet for Serengeti ${version}; treating it as unpublished"
+          fi
+          if [ "${{ steps.publish.outcome }}" = "success" ]; then
+            published="yes"
+          fi
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+          if [ "$published" = "yes" ]; then
+            echo "Serengeti ${version} is published on NuGet"
+          else
+            echo "Serengeti ${version} is not published on NuGet; release notes will use tagged-source install"
+          fi
+
   binaries:
     name: Build ${{ matrix.target }}
     needs: verify
@@ -913,7 +1068,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: [package, image, wasm, python, node, java]
+    needs: [package, image, wasm, python, node, java, csharp]
     runs-on: ubuntu-latest
 
     permissions:
@@ -976,6 +1131,7 @@ jobs:
           PYTHON_PUBLISHED: ${{ needs.python.outputs.published }}
           NODE_PUBLISHED: ${{ needs.node.outputs.published }}
           JAVA_PUBLISHED: ${{ needs.java.outputs.published }}
+          CSHARP_PUBLISHED: ${{ needs.csharp.outputs.published }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
@@ -1153,6 +1309,38 @@ jobs:
           \`\`\`
 
           Or compile \`sdks/java/src/main/java/io/serengeti/SerengetiBroker.java\` with \`javac --release 22\`. It requires Java 22+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` or \`-Dserengeti.library\` to the library file or directory, and run with \`--enable-native-access=ALL-UNNAMED\` on newer JDKs.
+          EOF
+          fi
+          if [ "${CSHARP_PUBLISHED:-no}" = "yes" ]; then
+            cat >> release-notes.md <<EOF
+          ## C# / .NET SDK
+
+          The .NET package is published to NuGet as \`Serengeti\`:
+
+          \`\`\`sh
+          dotnet add package Serengeti --version ${version}
+          \`\`\`
+
+          Or in a project file:
+
+          \`\`\`xml
+          <PackageReference Include="Serengeti" Version="${version}" />
+          \`\`\`
+
+          It requires .NET 8+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
+          EOF
+          else
+            cat >> release-notes.md <<EOF
+          ## C# / .NET SDK
+
+          The .NET package was not published to NuGet for this release. Build or reference the SDK from the tagged source:
+
+          \`\`\`sh
+          git clone --branch ${TAG} --depth 1 https://github.com/rodneyosodo/serengeti.git
+          cd serengeti && dotnet pack sdks/csharp/src/Serengeti/Serengeti.csproj -c Release
+          \`\`\`
+
+          Or reference \`sdks/csharp/src/Serengeti/Serengeti.csproj\` with \`<ProjectReference>\`. It requires .NET 8+ and the native \`libserengeti\` library (see the C / C++ SDK section above). Set \`SERENGETI_LIBRARY\` to the library file or directory, or install it in a system library path.
           EOF
           fi
           cat >> release-notes.md <<EOF
