@@ -1,0 +1,113 @@
+name: Release macOS binaries (optional)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build macOS archives for, for example v0.7.6
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 3
+  CARGO_HTTP_TIMEOUT: 60
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  macos:
+    name: Package macOS archives
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-release-macos-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Add Rust targets
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - name: Build and package macOS archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/serengeti/Cargo.toml | head -1)"
+          if [ "$version" != "${TAG#v}" ]; then
+            echo "::error::tag $TAG does not match crates/serengeti/Cargo.toml version $version"
+            exit 1
+          fi
+          targets=(x86_64-apple-darwin aarch64-apple-darwin)
+          mkdir -p dist/tools
+          cargo run --locked -p serengeti --example generate-completions -- dist/tools/completions
+          cargo run --locked -p serengeti --example generate-man-page -- dist/tools/man/serengeti.1
+          for target in "${targets[@]}"; do
+            cargo build --release --locked -p serengeti --bin serengeti --target "$target"
+            cargo build --release --locked -p serengeti-ffi --target "$target"
+            name="serengeti-${version}-${target}"
+            stage="dist/${name}"
+            mkdir -p "$stage/include" "$stage/lib/pkgconfig" "$stage/lib/cmake/serengeti"
+            install -m 755 "target/${target}/release/serengeti" "$stage/serengeti"
+            install -m 644 LICENSE README.md example-auth.json "$stage/"
+            install -m 644 sdks/c/include/serengeti.h "$stage/include/serengeti.h"
+            install -m 644 "target/${target}/release/libserengeti.dylib" "$stage/lib/libserengeti.dylib"
+            if [[ -f "target/${target}/release/libserengeti.a" ]]; then
+              install -m 644 "target/${target}/release/libserengeti.a" "$stage/lib/libserengeti.a"
+            fi
+            install_name_tool -id "@rpath/libserengeti.dylib" "$stage/lib/libserengeti.dylib"
+            codesign --force --sign - "$stage/lib/libserengeti.dylib"
+            sed -e 's|@PREFIX@|${pcfiledir}/../..|g' \
+              -e 's|@LIBDIR@|${prefix}/lib|g' \
+              -e 's|@INCLUDEDIR@|${prefix}/include|g' \
+              -e "s|@VERSION@|${version}|g" \
+              -e 's|@PRIVATE_LIBS@|-lpthread -lm|g' \
+              sdks/c/serengeti.pc.in > "$stage/lib/pkgconfig/serengeti.pc"
+            sed -e "s|@VERSION@|${version}|g" \
+              -e 's|@INCLUDEDIR@|${_serengeti_default_prefix}/include|g' \
+              -e 's|@LIBDIR@|${_serengeti_default_prefix}/lib|g' \
+              sdks/c/cmake/serengetiConfig.cmake.in \
+              > "$stage/lib/cmake/serengeti/serengetiConfig.cmake"
+            sed -e "s|@VERSION@|${version}|g" \
+              sdks/c/cmake/serengetiConfigVersion.cmake.in \
+              > "$stage/lib/cmake/serengeti/serengetiConfigVersion.cmake"
+            install -m 644 sdks/c/README.md "$stage/C-SDK.md"
+            cp -R dist/tools/completions "$stage/completions"
+            cp -R dist/tools/man "$stage/man"
+            tar -C dist -czf "dist/${name}.tar.gz" "$name"
+            ( cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+          done
+          for attempt in $(seq 1 40); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 15
+          done
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release $TAG was not created in time" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+          ls -lh dist/
